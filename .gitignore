@@ -1,0 +1,11 @@
+*.o
+*.lo
+*.la
+.deps/
+.libs/
+Makefile
+config.log
+config.status
+libtool
+src/rpki-client
+src/rpki-client.8
