@@ -539,30 +539,107 @@ http_parse_uri(char *uri, char **ohost, char **oport, char **opath)
 	return 0;
 }
 
+/* RP measurement: room for the dns_ok addrs= list (line is capped < 4096) */
+#define RPLOG_ADDRS_MAX	3072
+
+/*
+ * RP measurement: URI for a quoted uri="..." log value. The URI is first
+ * sanitized with http_info(); since its VIS_SAFE encoding leaves '"',
+ * '\n', '\r', '\t', '\b' and '\a' as they are, those are additionally
+ * escaped C-style here so the value cannot break the quoting or the line.
+ * '\\' is already escaped by http_info(), so the result is unambiguous.
+ */
+static const char *
+rplog_uri(const char *uri)
+{
+	static char	 buf[512];
+	const char	*s;
+	char		 e;
+	size_t		 n = 0;
+
+	for (s = http_info(uri); *s != '\0' && n < sizeof(buf) - 3; s++) {
+		switch (*s) {
+		case '"':  e = '"'; break;
+		case '\n': e = 'n'; break;
+		case '\r': e = 'r'; break;
+		case '\t': e = 't'; break;
+		case '\b': e = 'b'; break;
+		case '\a': e = 'a'; break;
+		default:   e = '\0'; break;
+		}
+		if (e != '\0') {
+			buf[n++] = '\\';
+			buf[n++] = e;
+		} else
+			buf[n++] = *s;
+	}
+	buf[n] = '\0';
+
+	return buf;
+}
+
 /*
  * Lookup the IP addresses for host:port.
  * Returns 0 on success and -1 on failure.
  */
 static int
-http_resolv(struct addrinfo **res, const char *host, const char *port)
+http_resolv(const struct http_request *req, struct addrinfo **res,
+    const char *host, const char *port)
 {
 	struct addrinfo hints;
-	int error;
+	struct addrinfo *ai;
+	char addrs[RPLOG_ADDRS_MAX], ipbuf[NI_MAXHOST];
+	const char *uri, *uport = port;
+	size_t alen, need;
+	uint64_t start, dur_us;
+	int error, truncated = 0;
 
 	memset(&hints, 0, sizeof(hints));
 	hints.ai_family = PF_UNSPEC;
 	hints.ai_socktype = SOCK_STREAM;
+	uri = rplog_uri(req->uri);
+	rplog("http", "dns_start", "id=%u uri=\"%s\" host=%s port=%s",
+	    req->id, uri, host, port);
+	start = getmonotime_ns();
 	error = getaddrinfo(host, port, &hints, res);
 	/*
 	 * If the services file is corrupt/missing, fall back
 	 * on our hard-coded defines.
 	 */
 	if (error == EAI_SERVICE)
-		error = getaddrinfo(host, "443", &hints, res);
+		error = getaddrinfo(host, (uport = "443"), &hints, res);
+	dur_us = (getmonotime_ns() - start) / 1000;
 	if (error != 0) {
+		rplog("http", "dns_fail", "id=%u uri=\"%s\" host=%s port=%s "
+		    "err_code=%d err=\"%s\" dur_us=%llu",
+		    req->id, uri, host, uport, error, gai_strerror(error),
+		    (unsigned long long)dur_us);
 		warnx("%s: %s", host, gai_strerror(error));
 		return -1;
 	}
+
+	/* all returned addresses, in the order getaddrinfo gave them */
+	addrs[0] = '\0';
+	alen = 0;
+	for (ai = *res; ai != NULL; ai = ai->ai_next) {
+		if (getnameinfo(ai->ai_addr, ai->ai_addrlen, ipbuf,
+		    sizeof(ipbuf), NULL, 0, NI_NUMERICHOST) != 0)
+			strlcpy(ipbuf, "?", sizeof(ipbuf));
+		/* only whole addresses, never a partial one */
+		need = (alen == 0 ? 0 : 1) + strlen(ipbuf);
+		if (alen + need >= sizeof(addrs)) {
+			truncated = 1;
+			break;
+		}
+		if (alen != 0)
+			addrs[alen++] = ',';
+		memcpy(addrs + alen, ipbuf, strlen(ipbuf) + 1);
+		alen += strlen(ipbuf);
+	}
+	rplog("http", "dns_ok",
+	    "id=%u uri=\"%s\" host=%s port=%s addrs=%s%s dur_us=%llu",
+	    req->id, uri, host, uport, addrs,
+	    truncated ? " truncated=1" : "", (unsigned long long)dur_us);
 
 	return 0;
 }
@@ -857,14 +934,15 @@ http_new(struct http_request *req)
 	http_conn_count++;
 
 	if (proxy.proxyhost != NULL) {
-		if (http_resolv(&conn->res0, proxy.proxyhost,
+		if (http_resolv(req, &conn->res0, proxy.proxyhost,
 		    proxy.proxyport) == -1) {
 			http_req_fail(req->id);
 			http_free(conn);
 			return;
 		}
 	} else {
-		if (http_resolv(&conn->res0, conn->host, conn->port) == -1) {
+		if (http_resolv(req, &conn->res0, conn->host,
+		    conn->port) == -1) {
 			http_req_fail(req->id);
 			http_free(conn);
 			return;

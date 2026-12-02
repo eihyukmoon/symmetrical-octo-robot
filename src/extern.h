@@ -1019,6 +1019,9 @@ void serialize_ccr_content(struct validation_data *);
 void		 logx(const char *fmt, ...)
 		    __attribute__((format(printf, 1, 2)));
 time_t		 getmonotime(void);
+uint64_t	 getmonotime_ns(void);
+void		 rplog(const char *, const char *, const char *, ...)
+		    __attribute__((format(printf, 3, 4)));
 time_t		 get_current_time(void);
 
 int	mkpath(const char *);
