@@ -145,6 +145,76 @@ getmonotime(void)
 }
 
 /*
+ * RP measurement: CLOCK_MONOTONIC in nanoseconds, for duration
+ * calculations. getmonotime() above is left untouched.
+ */
+uint64_t
+getmonotime_ns(void)
+{
+	struct timespec ts;
+
+	if (clock_gettime(CLOCK_MONOTONIC, &ts) != 0)
+		err(1, "clock_gettime");
+	return ((uint64_t)ts.tv_sec * 1000000000ULL + (uint64_t)ts.tv_nsec);
+}
+
+/*
+ * RP measurement log, always emitted regardless of verbose:
+ *   RPLOG <UTC ISO8601 with usec>Z <proc>: <event> key=value ...
+ * "fmt" carries the key=value part; callers must wrap values that may
+ * contain whitespace in double quotes. The whole line is built in a
+ * buffer and emitted with a single write(2) so that lines from the
+ * different processes sharing stderr do not interleave. A line
+ * (including the trailing newline) is always shorter than RPLOG_MAX.
+ */
+#define RPLOG_MAX	4096
+
+void
+rplog(const char *proc, const char *event, const char *fmt, ...)
+{
+	char		 buf[RPLOG_MAX];
+	char		 tbuf[32];
+	struct timespec	 ts;
+	struct tm	 tm;
+	va_list		 ap;
+	size_t		 len, max;
+	int		 n, saved_errno = errno;
+
+	/* keep room for '\n', total length stays < RPLOG_MAX */
+	max = sizeof(buf) - 1;
+
+	if (clock_gettime(CLOCK_REALTIME, &ts) != 0 ||
+	    gmtime_r(&ts.tv_sec, &tm) == NULL ||
+	    strftime(tbuf, sizeof(tbuf), "%Y-%m-%dT%H:%M:%S", &tm) == 0) {
+		ts.tv_nsec = 0;
+		strlcpy(tbuf, "1970-01-01T00:00:00", sizeof(tbuf));
+	}
+
+	n = snprintf(buf, max, "RPLOG %s.%06ldZ %s: %s", tbuf,
+	    (long)(ts.tv_nsec / 1000), proc, event);
+	if (n < 0)
+		goto out;
+	len = (size_t)n >= max ? max - 1 : (size_t)n;
+
+	if (fmt != NULL && len < max - 1) {
+		buf[len++] = ' ';
+		buf[len] = '\0';
+		va_start(ap, fmt);
+		n = vsnprintf(buf + len, max - len, fmt, ap);
+		va_end(ap);
+		if (n < 0)
+			goto out;
+		len = (size_t)n >= max - len ? max - 1 : len + (size_t)n;
+	}
+
+	buf[len++] = '\n';
+	if (write(STDERR_FILENO, buf, len) == -1)
+		;	/* best effort, nothing to do */
+ out:
+	errno = saved_errno;
+}
+
+/*
  * Time - Evaluation time is used as the current time if it is
  * larger than X509_TIME_MIN, otherwise the system time is used.
  */
