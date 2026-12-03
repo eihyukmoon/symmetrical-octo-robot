@@ -908,7 +908,9 @@ void		 rrdp_finish(unsigned int, int);
 void		 rsync_fetch(unsigned int, const char *, const char *,
 		    const char *);
 void		 rsync_abort(unsigned int);
-void		 http_fetch(unsigned int, const char *, const char *, int);
+void		 http_fetch(unsigned int, const char *, const char *,
+		    const char *, int);
+const char	*rrdp_ppuri(unsigned int);
 void		 rrdp_fetch(unsigned int, const char *, const char *,
 		    struct rrdp_session *);
 void		 rrdp_abort(unsigned int);

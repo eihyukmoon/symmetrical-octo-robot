@@ -59,6 +59,14 @@ struct rrdprepo {
 	SLIST_ENTRY(rrdprepo)	 entry;
 	char			*notifyuri;
 	char			*basedir;
+	/*
+	 * RP measurement: repouri (rsync base URI) of the PP whose
+	 * repo_lookup() created this rrdprepo. It names the PP that caused
+	 * the HTTP requests of this rrdprepo. Other PPs sharing the same
+	 * notification URI get the existing rrdprepo from rrdp_get() and
+	 * cause no HTTP request of their own, so they never show up here.
+	 */
+	char			*ppuri;
 	struct filepath_tree	 deleted;
 	unsigned int		 id;
 	enum repo_state		 state;
@@ -80,6 +88,11 @@ struct tarepo {
 	SLIST_ENTRY(tarepo)	 entry;
 	char			*descr;
 	char			*basedir;
+	/*
+	 * RP measurement: rsync_base_uri() of the TAL's first rsync URI,
+	 * NULL if the TAL has none.
+	 */
+	char			*ppuri;
 	char			**uri;
 	size_t			 num_uris;
 	size_t			 uriidx;
@@ -411,7 +424,7 @@ ta_fetch(struct tarepo *tr)
 		}
 
 		free(temp);
-		http_fetch(tr->id, tr->uri[tr->uriidx], NULL, fd);
+		http_fetch(tr->id, tr->uri[tr->uriidx], NULL, tr->ppuri, fd);
 	}
 }
 
@@ -419,6 +432,7 @@ static struct tarepo *
 ta_get(struct tal *tal)
 {
 	struct tarepo *tr;
+	size_t i;
 
 	/* no need to look for possible other repo */
 
@@ -438,6 +452,15 @@ ta_get(struct tal *tal)
 		tr->state = REPO_FAILED;
 		repo_done(tr, 0);
 		return tr;
+	}
+
+	/* RP measurement: rsync base URI of the TAL, if it has one */
+	for (i = 0; i < tal->num_uris; i++) {
+		if (strncasecmp(tal->uri[i], RSYNC_PROTO,
+		    RSYNC_PROTO_LEN) == 0) {
+			tr->ppuri = rsync_base_uri(tal->uri[i]);
+			break;
+		}
 	}
 
 	/* steal URI information from TAL */
@@ -471,6 +494,7 @@ ta_free(void)
 		SLIST_REMOVE_HEAD(&tarepos, entry);
 		free(tr->descr);
 		free(tr->basedir);
+		free(tr->ppuri);
 		free(tr->uri);
 		free(tr);
 	}
@@ -586,6 +610,20 @@ rrdp_find(unsigned int id)
 	return rr;
 }
 
+/*
+ * RP measurement: PP repouri stored in the rrdprepo with this id,
+ * NULL if there is none.
+ */
+const char *
+rrdp_ppuri(unsigned int id)
+{
+	struct rrdprepo *rr;
+
+	if ((rr = rrdp_find(id)) == NULL)
+		return NULL;
+	return rr->ppuri;
+}
+
 static void
 rrdp_free(void)
 {
@@ -596,6 +634,7 @@ rrdp_free(void)
 
 		free(rr->notifyuri);
 		free(rr->basedir);
+		free(rr->ppuri);
 
 		filepath_free(&rr->deleted);
 
@@ -889,7 +928,7 @@ rrdp_session_read(struct ibuf *b)
 }
 
 static struct rrdprepo *
-rrdp_get(const char *uri)
+rrdp_get(const char *uri, const char *ppuri)
 {
 	struct rrdp_session *state;
 	struct rrdprepo *rr;
@@ -908,6 +947,9 @@ rrdp_get(const char *uri)
 	SLIST_INSERT_HEAD(&rrdprepos, rr, entry);
 
 	if ((rr->notifyuri = strdup(uri)) == NULL)
+		err(1, NULL);
+	/* RP measurement: only set on creation, see struct rrdprepo */
+	if ((rr->ppuri = strdup(ppuri)) == NULL)
 		err(1, NULL);
 	rr->basedir = repo_dir(uri, ".rrdp", 1);
 
@@ -1264,7 +1306,7 @@ repo_lookup(int talid, const char *uri, const char *notify)
 
 	/* ... else try RRDP first if available then rsync */
 	if (notify != NULL)
-		rp->rrdp = rrdp_get(notify);
+		rp->rrdp = rrdp_get(notify, rp->repouri);
 	if (rp->rrdp == NULL)
 		rp->rsync = rsync_get(uri, rp->basedir);
 
