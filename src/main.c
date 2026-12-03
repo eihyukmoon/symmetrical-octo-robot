@@ -451,7 +451,8 @@ rsync_abort(unsigned int id)
  * Request a file from a https uri, data is written to the file descriptor fd.
  */
 void
-http_fetch(unsigned int id, const char *uri, const char *last_mod, int fd)
+http_fetch(unsigned int id, const char *uri, const char *last_mod,
+    const char *ppuri, int fd)
 {
 	struct ibuf	*b;
 
@@ -459,6 +460,8 @@ http_fetch(unsigned int id, const char *uri, const char *last_mod, int fd)
 	io_simple_buffer(b, &id, sizeof(id));
 	io_str_buffer(b, uri);
 	io_opt_str_buffer(b, last_mod);
+	/* RP measurement: rsync base URI of the PP, may be NULL */
+	io_opt_str_buffer(b, ppuri);
 	/* pass file as fd */
 	ibuf_fd_set(b, fd);
 	io_close_buffer(httpq, b);
@@ -484,7 +487,7 @@ rrdp_http_fetch(unsigned int id, const char *uri, const char *last_mod)
 	ibuf_fd_set(b, pi[0]);
 	io_close_buffer(rrdpq, b);
 
-	http_fetch(id, uri, last_mod, pi[1]);
+	http_fetch(id, uri, last_mod, rrdp_ppuri(id), pi[1]);
 }
 
 void

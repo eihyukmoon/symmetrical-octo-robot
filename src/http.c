@@ -156,6 +156,7 @@ struct http_request {
 	char			*host;
 	char			*port;
 	const char		*path;	/* points into uri */
+	char			*rsync;	/* RP measurement: PP rsync base URI */
 	unsigned int		 id;
 	int			 outfd;
 	int			 redirect_loop;
@@ -177,7 +178,7 @@ static size_t tls_ca_size;
 #endif
 
 /* HTTP request API */
-static void	http_req_new(unsigned int, char *, char *, int, int);
+static void	http_req_new(unsigned int, char *, char *, char *, int, int);
 static void	http_req_free(struct http_request *);
 static void	http_req_done(unsigned int, enum http_result, const char *);
 static void	http_req_fail(unsigned int);
@@ -543,22 +544,31 @@ http_parse_uri(char *uri, char **ohost, char **oport, char **opath)
 /* RP measurement: room for the dns_ok addrs= list (line is capped < 4096) */
 #define RPLOG_ADDRS_MAX	3072
 
+/* RP measurement: size of a rplog_uri() buffer */
+#define RPLOG_URI_MAX	512
+
 /*
- * RP measurement: URI for a quoted uri="..." log value. The URI is first
- * sanitized with http_info(); since its VIS_SAFE encoding leaves '"',
+ * RP measurement: URI for a quoted "..." log value, written to the
+ * caller's buf (bufsz >= 4) so several values can be built for one
+ * rplog() call. NULL gives "". The URI is first sanitized with
+ * http_info(); since its VIS_SAFE encoding leaves '"',
  * '\n', '\r', '\t', '\b' and '\a' as they are, those are additionally
  * escaped C-style here so the value cannot break the quoting or the line.
  * '\\' is already escaped by http_info(), so the result is unambiguous.
  */
 static const char *
-rplog_uri(const char *uri)
+rplog_uri(char *buf, size_t bufsz, const char *uri)
 {
-	static char	 buf[512];
 	const char	*s;
 	char		 e;
 	size_t		 n = 0;
 
-	for (s = http_info(uri); *s != '\0' && n < sizeof(buf) - 3; s++) {
+	if (uri == NULL) {
+		buf[0] = '\0';
+		return buf;
+	}
+
+	for (s = http_info(uri); *s != '\0' && n < bufsz - 3; s++) {
 		switch (*s) {
 		case '"':  e = '"'; break;
 		case '\n': e = 'n'; break;
@@ -590,7 +600,8 @@ http_resolv(const struct http_request *req, struct addrinfo **res,
 	struct addrinfo hints;
 	struct addrinfo *ai;
 	char addrs[RPLOG_ADDRS_MAX], ipbuf[NI_MAXHOST];
-	const char *uri, *uport = port;
+	char ubuf[RPLOG_URI_MAX], rbuf[RPLOG_URI_MAX];
+	const char *uri, *rsync, *uport = port;
 	size_t alen, need;
 	uint64_t start, dur_us;
 	int error, truncated = 0;
@@ -598,9 +609,11 @@ http_resolv(const struct http_request *req, struct addrinfo **res,
 	memset(&hints, 0, sizeof(hints));
 	hints.ai_family = PF_UNSPEC;
 	hints.ai_socktype = SOCK_STREAM;
-	uri = rplog_uri(req->uri);
-	rplog("http", "dns_start", "id=%u uri=\"%s\" host=%s port=%s",
-	    req->id, uri, host, port);
+	uri = rplog_uri(ubuf, sizeof(ubuf), req->uri);
+	rsync = rplog_uri(rbuf, sizeof(rbuf), req->rsync);
+	rplog("http", "dns_start",
+	    "rsync=\"%s\" id=%u uri=\"%s\" host=%s port=%s",
+	    rsync, req->id, uri, host, port);
 	start = getmonotime_ns();
 	error = getaddrinfo(host, port, &hints, res);
 	/*
@@ -611,9 +624,9 @@ http_resolv(const struct http_request *req, struct addrinfo **res,
 		error = getaddrinfo(host, (uport = "443"), &hints, res);
 	dur_us = (getmonotime_ns() - start) / 1000;
 	if (error != 0) {
-		rplog("http", "dns_fail", "id=%u uri=\"%s\" host=%s port=%s "
-		    "err_code=%d err=\"%s\" dur_us=%llu",
-		    req->id, uri, host, uport, error, gai_strerror(error),
+		rplog("http", "dns_fail", "rsync=\"%s\" id=%u uri=\"%s\" "
+		    "host=%s port=%s err_code=%d err=\"%s\" dur_us=%llu",
+		    rsync, req->id, uri, host, uport, error, gai_strerror(error),
 		    (unsigned long long)dur_us);
 		warnx("%s: %s", host, gai_strerror(error));
 		return -1;
@@ -637,9 +650,9 @@ http_resolv(const struct http_request *req, struct addrinfo **res,
 		memcpy(addrs + alen, ipbuf, strlen(ipbuf) + 1);
 		alen += strlen(ipbuf);
 	}
-	rplog("http", "dns_ok",
-	    "id=%u uri=\"%s\" host=%s port=%s addrs=%s%s dur_us=%llu",
-	    req->id, uri, host, uport, addrs,
+	rplog("http", "dns_ok", "rsync=\"%s\" id=%u uri=\"%s\" "
+	    "host=%s port=%s addrs=%s%s dur_us=%llu",
+	    rsync, req->id, uri, host, uport, addrs,
 	    truncated ? " truncated=1" : "", (unsigned long long)dur_us);
 
 	return 0;
@@ -649,8 +662,8 @@ http_resolv(const struct http_request *req, struct addrinfo **res,
  * Create and queue a new request.
  */
 static void
-http_req_new(unsigned int id, char *uri, char *modified_since, int count,
-    int outfd)
+http_req_new(unsigned int id, char *uri, char *modified_since, char *rsync,
+    int count, int outfd)
 {
 	struct http_request *req;
 	char *host, *port, *path;
@@ -658,6 +671,7 @@ http_req_new(unsigned int id, char *uri, char *modified_since, int count,
 	if (http_parse_uri(uri, &host, &port, &path) == -1) {
 		free(uri);
 		free(modified_since);
+		free(rsync);
 		close(outfd);
 		http_req_fail(id);
 		return;
@@ -673,6 +687,7 @@ http_req_new(unsigned int id, char *uri, char *modified_since, int count,
 	req->path = path;
 	req->uri = uri;
 	req->modified_since = modified_since;
+	req->rsync = rsync;
 	req->redirect_loop = count;
 
 	TAILQ_INSERT_TAIL(&queue, req, entry);
@@ -692,6 +707,7 @@ http_req_free(struct http_request *req)
 	/* no need to free req->path it points into req->uri */
 	free(req->uri);
 	free(req->modified_since);
+	free(req->rsync);
 
 	if (req->outfd != -1)
 		close(req->outfd);
@@ -1438,7 +1454,7 @@ http_isok(struct http_connection *conn)
 static void
 http_redirect(struct http_connection *conn)
 {
-	char *uri, *mod_since = NULL;
+	char *uri, *mod_since = NULL, *rsync = NULL;
 	int outfd;
 
 	/* move uri and fd out for new request */
@@ -1451,10 +1467,14 @@ http_redirect(struct http_connection *conn)
 	if (conn->req->modified_since)
 		if ((mod_since = strdup(conn->req->modified_since)) == NULL)
 			err(1, NULL);
+	/* RP measurement: the redirected request keeps the PP */
+	if (conn->req->rsync)
+		if ((rsync = strdup(conn->req->rsync)) == NULL)
+			err(1, NULL);
 
 	logx("redirect to %s", http_info(uri));
-	http_req_new(conn->req->id, uri, mod_since, conn->req->redirect_loop,
-	    outfd);
+	http_req_new(conn->req->id, uri, mod_since, rsync,
+	    conn->req->redirect_loop, outfd);
 
 	/* clear request before moving connection to idle */
 	http_req_free(conn->req);
@@ -2319,7 +2339,7 @@ proc_http(char *bind_addr, int fd)
 			while ((b = io_buf_get(msgq)) != NULL) {
 				unsigned int id;
 				char *uri;
-				char *mod;
+				char *mod, *rsync;
 
 				if (!ibuf_fd_avail(b))
 					errx(1, "expected fd not received");
@@ -2327,9 +2347,11 @@ proc_http(char *bind_addr, int fd)
 				io_read_buf(b, &id, sizeof(id));
 				io_read_str(b, &uri);
 				io_read_opt_str(b, &mod);
+				io_read_opt_str(b, &rsync);
 
 				/* queue up new requests */
-				http_req_new(id, uri, mod, 0, ibuf_fd_get(b));
+				http_req_new(id, uri, mod, rsync, 0,
+				    ibuf_fd_get(b));
 				ibuf_free(b);
 			}
 		}
