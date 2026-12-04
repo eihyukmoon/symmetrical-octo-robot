@@ -28,6 +28,7 @@
 #include <fts.h>
 #include <limits.h>
 #include <poll.h>
+#include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -42,6 +43,8 @@ extern int		rrdpon;
 extern int		repo_timeout;
 extern time_t		deadline;
 int			nofetch;
+/* RP measurement: why nofetch was set, for repo_try stage=cache reason= */
+static const char	*nofetch_reason = "unknown";
 
 enum repo_state {
 	REPO_LOADING = 0,
@@ -118,6 +121,7 @@ struct repo {
 	int			 talid;
 	int			 stats_used[TALSZ_MAX];
 	unsigned int		 id;		/* identifier */
+	uint64_t		 rp_stage_start; /* RP: last repo_try, ns */
 };
 static SLIST_HEAD(, repo)	repos = SLIST_HEAD_INITIALIZER(repos);
 
@@ -125,6 +129,7 @@ static SLIST_HEAD(, repo)	repos = SLIST_HEAD_INITIALIZER(repos);
 unsigned int		repoid;
 
 static struct rsyncrepo	*rsync_get(const char *, const char *);
+static const struct rsyncrepo *rsync_lookup(const char *);
 static void		 remove_contents(char *);
 
 /*
@@ -332,6 +337,105 @@ repo_state_string(const struct repo *rp)
 }
 
 /*
+ * RP measurement: repo_try / repo_end lines of the parent process.
+ * A PP (struct repo, named by its rsync base URI) goes through the
+ * stages rrdp -> rsync -> cache, a TA through ta -> cache. repo_try is
+ * logged when a PP starts a stage, repo_end when that stage ends (not
+ * for cache). channel= on rrdp, rsync and ta tells whether the PP
+ * created the rrdprepo/rsyncrepo/tarepo (new) or joined an existing
+ * one that was loading, done or failed; only new causes a fetch.
+ */
+#define RPLOG_URI_MAX	512
+
+/* PP name: rsync base URI, for a TA the one stored in the tarepo. */
+static const char *
+rp_pp(const struct repo *rp)
+{
+	if (rp->ta != NULL)
+		return rp->ta->ppuri;
+	return rp->repouri;
+}
+
+/* The stage of the backend the PP is attached to. */
+static const char *
+rp_stage(const struct repo *rp)
+{
+	if (rp->ta != NULL)
+		return "ta";
+	if (rp->rsync != NULL)
+		return "rsync";
+	if (rp->rrdp != NULL)
+		return "rrdp";
+	return "cache";
+}
+
+/* channel= value: new if there was no channel before, else its state. */
+static const char *
+rp_channel(int existed, enum repo_state state)
+{
+	if (!existed)
+		return "new";
+	switch (state) {
+	case REPO_LOADING:
+		return "loading";
+	case REPO_DONE:
+		return "done";
+	case REPO_FAILED:
+		return "failed";
+	}
+	return "unknown";
+}
+
+/* repo_try; fmt gives the stage specific fields, starting with a space. */
+static void __attribute__((format(printf, 4, 5)))
+rp_repo_try(struct repo *rp, const char *pp, const char *stage,
+    const char *fmt, ...)
+{
+	char	 pbuf[RPLOG_URI_MAX], extra[2 * RPLOG_URI_MAX];
+	va_list	 ap;
+
+	va_start(ap, fmt);
+	vsnprintf(extra, sizeof(extra), fmt, ap);
+	va_end(ap);
+
+	rp->rp_stage_start = getmonotime_ns();
+	rplog("parent", "repo_try", "rsync=\"%s\" repo_id=%u stage=%s%s",
+	    rplog_str(pbuf, sizeof(pbuf), pp), rp->id, stage, extra);
+}
+
+/* repo_end; zero forces dur_us=0 (joined a channel that had ended). */
+static void
+rp_repo_end(const struct repo *rp, const char *pp, const char *stage,
+    int ok, int zero)
+{
+	char		 pbuf[RPLOG_URI_MAX];
+	uint64_t	 dur = 0;
+
+	if (!zero)
+		dur = (getmonotime_ns() - rp->rp_stage_start) / 1000;
+	rplog("parent", "repo_end",
+	    "rsync=\"%s\" repo_id=%u stage=%s result=%s dur_us=%llu",
+	    rplog_str(pbuf, sizeof(pbuf), pp), rp->id, stage,
+	    ok ? "ok" : "fail", (unsigned long long)dur);
+}
+
+/*
+ * The channel of the PP is already done or failed, so repo_done() is
+ * not called for it: log the end now, and the move to the cache if it
+ * failed. zero: the PP joined an ended channel (channel=done|failed),
+ * dur_us=0; else the new channel ended at once (e.g. mkpath failed).
+ */
+static void
+rp_repo_settled(struct repo *rp, int zero)
+{
+	int ok = repo_state(rp) == REPO_DONE;
+
+	rp_repo_end(rp, rp_pp(rp), rp_stage(rp), ok, zero);
+	if (!ok)
+		rp_repo_try(rp, rp_pp(rp), "cache", "%s", "");
+}
+
+/*
  * Function called once a repository is done with the sync. Either
  * successfully or after failure.
  */
@@ -340,19 +444,31 @@ repo_done(const void *vp, int ok)
 {
 	struct repo *rp;
 	struct timespec flush_time;
+	const struct rsyncrepo *oldrs;
+	const char *chan;
 
 	SLIST_FOREACH(rp, &repos, entry) {
 		if (vp != rp->ta && vp != rp->rsync && vp != rp->rrdp)
 			continue;
 
+		/* RP measurement: end of the stage, one line per PP */
+		rp_repo_end(rp, rp_pp(rp), rp_stage(rp), ok, 0);
+
 		/* for rrdp try to fall back to rsync */
 		if (vp == rp->rrdp && !ok && !nofetch) {
 			rp->rrdp = NULL;
+			oldrs = rsync_lookup(rp->repouri);
+			chan = oldrs != NULL ?
+			    rp_channel(1, oldrs->state) : "new";
 			rp->rsync = rsync_get(rp->repouri, rp->basedir);
+			rp_repo_try(rp, rp->repouri, "rsync",
+			    " rsync_id=%u channel=%s", rp->rsync->id, chan);
 			/* need to check if it was already loaded */
 			if (repo_state(rp) == REPO_LOADING)
 				continue;
-		}
+			rp_repo_settled(rp, oldrs != NULL);
+		} else if (!ok)
+			rp_repo_try(rp, rp_pp(rp), "cache", "%s", "");
 
 		entityq_flush(&rp->queue, rp);
 		clock_gettime(CLOCK_MONOTONIC, &flush_time);
@@ -499,6 +615,21 @@ ta_free(void)
 		free(tr->uri);
 		free(tr);
 	}
+}
+
+/*
+ * RP measurement: the rsyncrepo for this rsync base URI if it exists,
+ * without creating one (rsync_get() would start a fetch).
+ */
+static const struct rsyncrepo *
+rsync_lookup(const char *repouri)
+{
+	struct rsyncrepo *rr;
+
+	SLIST_FOREACH(rr, &rsyncrepos, entry)
+		if (strcmp(rr->repouri, repouri) == 0)
+			return rr;
+	return NULL;
 }
 
 static struct rsyncrepo *
@@ -936,6 +1067,21 @@ rrdp_session_read(struct ibuf *b)
 	return s;
 }
 
+/*
+ * RP measurement: the rrdprepo for this notification URI in any state,
+ * without creating one. rrdp_get() returns NULL for a failed one.
+ */
+static const struct rrdprepo *
+rrdp_lookup(const char *uri)
+{
+	struct rrdprepo *rr;
+
+	SLIST_FOREACH(rr, &rrdprepos, entry)
+		if (strcmp(rr->notifyuri, uri) == 0)
+			return rr;
+	return NULL;
+}
+
 static struct rrdprepo *
 rrdp_get(const char *uri, const char *ppuri)
 {
@@ -1226,6 +1372,8 @@ struct repo *
 ta_lookup(int id, struct tal *tal)
 {
 	struct repo	*rp;
+	char		*pp = NULL;
+	size_t		 i;
 
 	if (tal->num_uris == 0)
 		errx(1, "TAL %s has no URI", tal->descr);
@@ -1244,6 +1392,16 @@ ta_lookup(int id, struct tal *tal)
 	/* check if sync disabled ... */
 	if (noop) {
 		logx("%s: using cache", rp->basedir);
+		/* RP measurement: same PP name as the tarepo would have */
+		for (i = 0; i < tal->num_uris; i++) {
+			if (strncasecmp(tal->uri[i], RSYNC_PROTO,
+			    RSYNC_PROTO_LEN) == 0) {
+				(void)rsync_base_uri(tal->uri[i], &pp);
+				break;
+			}
+		}
+		rp_repo_try(rp, pp, "cache", " reason=noop");
+		free(pp);
 		entityq_flush(&rp->queue, rp);
 		return rp;
 	}
@@ -1253,10 +1411,15 @@ ta_lookup(int id, struct tal *tal)
 		warn("mkpath %s", rp->basedir);
 
 	rp->ta = ta_get(tal);
+	/* ta_get() always creates a new tarepo */
+	rp_repo_try(rp, rp->ta->ppuri, "ta", " ta_id=%u channel=new",
+	    rp->ta->id);
 
 	/* need to check if it was already loaded */
-	if (repo_state(rp) != REPO_LOADING)
+	if (repo_state(rp) != REPO_LOADING) {
+		rp_repo_settled(rp, 0);
 		entityq_flush(&rp->queue, rp);
+	}
 
 	return rp;
 }
@@ -1268,7 +1431,12 @@ struct repo *
 repo_lookup(int talid, const char *uri, const char *notify)
 {
 	struct repo	*rp;
+	const struct rrdprepo *oldrr, *rrdp;
+	const struct rsyncrepo *oldrs;
+	const char	*chan;
 	char		*repouri = NULL;
+	char		 nbuf[RPLOG_URI_MAX];
+	int		 joined = 0;
 
 	if (!rsync_base_uri(uri, &repouri))
 		errx(1, "bad caRepository URI: %s", uri);
@@ -1300,11 +1468,14 @@ repo_lookup(int talid, const char *uri, const char *notify)
 		if (talrepocnt[talid] == MAX_REPO_PER_TAL)
 			warnx("too many repositories under %s", tals[talid]);
 		nofetch = 1;
+		nofetch_reason = "repo_limit";
 	}
 
 	/* check if sync disabled ... */
 	if (noop || nofetch) {
 		logx("%s: using cache", rp->basedir);
+		rp_repo_try(rp, rp->repouri, "cache", " reason=%s",
+		    noop ? "noop" : nofetch_reason);
 		entityq_flush(&rp->queue, rp);
 		return rp;
 	}
@@ -1314,14 +1485,36 @@ repo_lookup(int talid, const char *uri, const char *notify)
 		warn("mkpath %s", rp->basedir);
 
 	/* ... else try RRDP first if available then rsync */
-	if (notify != NULL)
+	if (notify != NULL) {
+		/* RP measurement: existing rrdprepo, also a failed one */
+		oldrr = rrdp_lookup(notify);
+		chan = oldrr != NULL ? rp_channel(1, oldrr->state) : "new";
+		joined = oldrr != NULL;
 		rp->rrdp = rrdp_get(notify, rp->repouri);
-	if (rp->rrdp == NULL)
+		/* rrdp_get() returns NULL only for a failed rrdprepo */
+		rrdp = rp->rrdp != NULL ? rp->rrdp : oldrr;
+		if (rrdp != NULL)
+			rp_repo_try(rp, rp->repouri, "rrdp",
+			    " notify=\"%s\" rrdp_id=%u channel=%s",
+			    rplog_str(nbuf, sizeof(nbuf), notify), rrdp->id,
+			    chan);
+		if (rp->rrdp == NULL)
+			rp_repo_end(rp, rp->repouri, "rrdp", 0, 1);
+	}
+	if (rp->rrdp == NULL) {
+		oldrs = rsync_lookup(rp->repouri);
+		chan = oldrs != NULL ? rp_channel(1, oldrs->state) : "new";
+		joined = oldrs != NULL;
 		rp->rsync = rsync_get(uri, rp->basedir);
+		rp_repo_try(rp, rp->repouri, "rsync",
+		    " rsync_id=%u channel=%s", rp->rsync->id, chan);
+	}
 
 	/* need to check if it was already loaded */
-	if (repo_state(rp) != REPO_LOADING)
+	if (repo_state(rp) != REPO_LOADING) {
+		rp_repo_settled(rp, joined);
 		entityq_flush(&rp->queue, rp);
+	}
 
 	return rp;
 }
@@ -1543,6 +1736,7 @@ repo_check_timeout(int timeout)
 		if (deadline <= now) {
 			warnx("deadline reached, giving up on repository sync");
 			nofetch = 1;
+			nofetch_reason = "deadline";
 			/* clear deadline since nofetch is set */
 			deadline = 0;
 			/* increase now enough so that all pending repos fail */
