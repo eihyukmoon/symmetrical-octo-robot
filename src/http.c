@@ -58,6 +58,7 @@
 #include <netdb.h>
 #include <poll.h>
 #include <signal.h>
+#include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -145,6 +146,15 @@ struct http_connection {
 	int			keep_alive;
 	short			events;
 	enum http_state		state;
+	/* RP measurement */
+	uint64_t		rp_conn_start;	/* current address attempt */
+	uint64_t		rp_tls_start;	/* TLS handshake start */
+	unsigned int		rp_nreq;	/* requests sent on conn */
+	const char		*rp_stage;	/* http_fail stage, or NULL */
+	char			rp_err[1024];	/* http_fail err */
+	unsigned int		rp_tried;	/* failed address attempts */
+	unsigned int		rp_fail_tried;	/* tried= for http_fail connect */
+	size_t			rp_wire;	/* body bytes read, before inflate */
 };
 
 LIST_HEAD(http_conn_list, http_connection);
@@ -157,6 +167,8 @@ struct http_request {
 	char			*port;
 	const char		*path;	/* points into uri */
 	char			*rsync;	/* RP measurement: PP rsync base URI */
+	uint64_t		 rp_sched;	/* RP: taken off the queue */
+	uint64_t		 rp_sent;	/* RP: http_req was logged */
 	unsigned int		 id;
 	int			 outfd;
 	int			 redirect_loop;
@@ -544,50 +556,12 @@ http_parse_uri(char *uri, char **ohost, char **oport, char **opath)
 /* RP measurement: room for the dns_ok addrs= list (line is capped < 4096) */
 #define RPLOG_ADDRS_MAX	3072
 
-/* RP measurement: size of a rplog_uri() buffer */
+/* RP measurement: gai_strerror() of the last failed http_resolv() */
+static const char *rp_dns_err;
+
+/* RP measurement: rplog_str() buffer sizes for URIs and error texts */
 #define RPLOG_URI_MAX	512
-
-/*
- * RP measurement: URI for a quoted "..." log value, written to the
- * caller's buf (bufsz >= 4) so several values can be built for one
- * rplog() call. NULL gives "". The URI is first sanitized with
- * http_info(); since its VIS_SAFE encoding leaves '"',
- * '\n', '\r', '\t', '\b' and '\a' as they are, those are additionally
- * escaped C-style here so the value cannot break the quoting or the line.
- * '\\' is already escaped by http_info(), so the result is unambiguous.
- */
-static const char *
-rplog_uri(char *buf, size_t bufsz, const char *uri)
-{
-	const char	*s;
-	char		 e;
-	size_t		 n = 0;
-
-	if (uri == NULL) {
-		buf[0] = '\0';
-		return buf;
-	}
-
-	for (s = http_info(uri); *s != '\0' && n < bufsz - 3; s++) {
-		switch (*s) {
-		case '"':  e = '"'; break;
-		case '\n': e = 'n'; break;
-		case '\r': e = 'r'; break;
-		case '\t': e = 't'; break;
-		case '\b': e = 'b'; break;
-		case '\a': e = 'a'; break;
-		default:   e = '\0'; break;
-		}
-		if (e != '\0') {
-			buf[n++] = '\\';
-			buf[n++] = e;
-		} else
-			buf[n++] = *s;
-	}
-	buf[n] = '\0';
-
-	return buf;
-}
+#define RPLOG_ERR_MAX	1024
 
 /*
  * Lookup the IP addresses for host:port.
@@ -609,8 +583,8 @@ http_resolv(const struct http_request *req, struct addrinfo **res,
 	memset(&hints, 0, sizeof(hints));
 	hints.ai_family = PF_UNSPEC;
 	hints.ai_socktype = SOCK_STREAM;
-	uri = rplog_uri(ubuf, sizeof(ubuf), req->uri);
-	rsync = rplog_uri(rbuf, sizeof(rbuf), req->rsync);
+	uri = rplog_str(ubuf, sizeof(ubuf), req->uri);
+	rsync = rplog_str(rbuf, sizeof(rbuf), req->rsync);
 	rplog("http", "dns_start",
 	    "rsync=\"%s\" id=%u uri=\"%s\" host=%s port=%s",
 	    rsync, req->id, uri, host, port);
@@ -628,6 +602,7 @@ http_resolv(const struct http_request *req, struct addrinfo **res,
 		    "host=%s port=%s err_code=%d err=\"%s\" dur_us=%llu",
 		    rsync, req->id, uri, host, uport, error, gai_strerror(error),
 		    (unsigned long long)dur_us);
+		rp_dns_err = gai_strerror(error);
 		warnx("%s: %s", host, gai_strerror(error));
 		return -1;
 	}
@@ -659,6 +634,198 @@ http_resolv(const struct http_request *req, struct addrinfo **res,
 }
 
 /*
+ * RP measurement helpers for the connection and request events.
+ * Every externally supplied string goes through rplog_str() with its
+ * own buffer. Helpers that build an error text save and restore errno
+ * so the existing warn() calls around them still see the right value.
+ */
+#define RPLOG_PREFIX_MAX	(2 * RPLOG_URI_MAX + 64)
+
+/* rsync="..." id=N uri="..." prefix, same order as the dns_* events */
+static const char *
+rp_prefix(char *buf, size_t bufsz, const char *rsync, unsigned int id,
+    const char *uri)
+{
+	char rbuf[RPLOG_URI_MAX], ubuf[RPLOG_URI_MAX];
+
+	rplog_str(rbuf, sizeof(rbuf), rsync);
+	rplog_str(ubuf, sizeof(ubuf), uri);
+	snprintf(buf, bufsz, "rsync=\"%s\" id=%u uri=\"%s\"", rbuf, id, ubuf);
+	return buf;
+}
+
+static const char *
+rp_req_prefix(char *buf, size_t bufsz, const struct http_request *req)
+{
+	if (req == NULL)
+		return rp_prefix(buf, bufsz, NULL, 0, NULL);
+	return rp_prefix(buf, bufsz, req->rsync, req->id, req->uri);
+}
+
+static unsigned long long
+rp_since_us(uint64_t start)
+{
+	if (start == 0)
+		return 0;
+	return (getmonotime_ns() - start) / 1000;
+}
+
+/*
+ * conn_ok (what == NULL) or conn_fail for the address in conn->res.
+ * err is "<what>: strerror(errnum)", or just "<what>" if errnum is 0.
+ */
+static void
+rp_conn_end(struct http_connection *conn, const char *what, int errnum)
+{
+	char pbuf[RPLOG_PREFIX_MAX], ebuf[RPLOG_ERR_MAX], ip[NI_MAXHOST];
+	char err[256];
+	unsigned long long dur;
+	int saved_errno = errno;
+
+	dur = rp_since_us(conn->rp_conn_start);
+	rp_req_prefix(pbuf, sizeof(pbuf), conn->req);
+	strlcpy(ip, ip_info(conn), sizeof(ip));
+	if (what == NULL) {
+		rplog("http", "conn_ok", "%s ip=%s dur_us=%llu", pbuf, ip, dur);
+	} else {
+		if (errnum != 0)
+			snprintf(err, sizeof(err), "%s: %s", what,
+			    strerror(errnum));
+		else
+			strlcpy(err, what, sizeof(err));
+		/* for http_fail tried= */
+		conn->rp_tried++;
+		rplog("http", "conn_fail", "%s ip=%s dur_us=%llu err=\"%s\"",
+		    pbuf, ip, dur,
+		    rplog_str(ebuf, sizeof(ebuf), err));
+	}
+	errno = saved_errno;
+}
+
+/* tls_ok (err == NULL) or tls_fail */
+static void
+rp_tls_end(struct http_connection *conn, const char *err)
+{
+	char pbuf[RPLOG_PREFIX_MAX], ebuf[RPLOG_ERR_MAX], ip[NI_MAXHOST];
+	unsigned long long dur;
+	int saved_errno = errno;
+
+	dur = rp_since_us(conn->rp_tls_start);
+	rp_req_prefix(pbuf, sizeof(pbuf), conn->req);
+	strlcpy(ip, ip_info(conn), sizeof(ip));
+	if (err == NULL)
+		rplog("http", "tls_ok", "%s ip=%s dur_us=%llu", pbuf, ip, dur);
+	else
+		rplog("http", "tls_fail", "%s ip=%s dur_us=%llu err=\"%s\"",
+		    pbuf, ip, dur, rplog_str(ebuf, sizeof(ebuf), err));
+	errno = saved_errno;
+}
+
+/*
+ * Record where and why the request on conn failed. Must be called right
+ * before http_failed(), which emits the http_fail event.
+ */
+static void
+rp_fail(struct http_connection *conn, const char *stage, const char *fmt, ...)
+    __attribute__((format(printf, 3, 4)));
+
+static void
+rp_fail(struct http_connection *conn, const char *stage, const char *fmt, ...)
+{
+	va_list ap;
+	int saved_errno = errno;
+
+	conn->rp_stage = stage;
+	va_start(ap, fmt);
+	vsnprintf(conn->rp_err, sizeof(conn->rp_err), fmt, ap);
+	va_end(ap);
+	errno = saved_errno;
+}
+
+/*
+ * " total_us=N[ xfer_us=N]", shared by http_done and http_fail:
+ * total_us from when the request left the queue, xfer_us from http_req,
+ * left out if the request was never sent.
+ */
+static const char *
+rp_times(char *buf, size_t bufsz, const struct http_request *req)
+{
+	if (req->rp_sent != 0)
+		snprintf(buf, bufsz, " total_us=%llu xfer_us=%llu",
+		    rp_since_us(req->rp_sched), rp_since_us(req->rp_sent));
+	else
+		snprintf(buf, bufsz, " total_us=%llu",
+		    rp_since_us(req->rp_sched));
+	return buf;
+}
+
+/*
+ * http_fail. stage=connect always has tried=N, the number of addresses
+ * that failed, even if it is 1. stage=connect and stage=tls carry no
+ * err: the reasons are in the conn_fail / tls_fail lines of the same
+ * request.
+ */
+static void
+rp_req_fail(const struct http_request *req, const char *stage,
+    unsigned int tried, const char *err)
+{
+	char pbuf[RPLOG_PREFIX_MAX], ebuf[RPLOG_ERR_MAX], tbuf[64];
+	char efield[RPLOG_ERR_MAX + 8] = "";
+	char trbuf[32] = "";
+	int saved_errno = errno;
+
+	rp_req_prefix(pbuf, sizeof(pbuf), req);
+	if (strcmp(stage, "connect") == 0)
+		snprintf(trbuf, sizeof(trbuf), " tried=%u", tried);
+	if (strcmp(stage, "connect") != 0 && strcmp(stage, "tls") != 0)
+		snprintf(efield, sizeof(efield), " err=\"%s\"",
+		    rplog_str(ebuf, sizeof(ebuf), err));
+	rplog("http", "http_fail", "%s stage=%s%s%s%s",
+	    pbuf, stage, trbuf, efield, rp_times(tbuf, sizeof(tbuf), req));
+	errno = saved_errno;
+}
+
+static const char *
+rp_tls_error(struct tls *tls)
+{
+	const char *e;
+
+	if (tls == NULL || (e = tls_error(tls)) == NULL)
+		return "unknown";
+	return e;
+}
+
+/* where a request was when it timed out, for the timeout err text */
+static const char *
+rp_state_phase(enum http_state state)
+{
+	switch (state) {
+	case STATE_CONNECT:
+		return "connect";
+	case STATE_TLSCONNECT:
+		return "tls handshake";
+	case STATE_PROXY_REQUEST:
+	case STATE_PROXY_STATUS:
+	case STATE_PROXY_RESPONSE:
+		return "proxy";
+	case STATE_REQUEST:
+		return "request write";
+	case STATE_RESPONSE_STATUS:
+	case STATE_RESPONSE_HEADER:
+		return "response header";
+	case STATE_RESPONSE_DATA:
+	case STATE_RESPONSE_CHUNKED_HEADER:
+	case STATE_RESPONSE_CHUNKED_CRLF:
+	case STATE_RESPONSE_CHUNKED_TRAILER:
+		return "response body";
+	case STATE_WRITE_DATA:
+		return "data write";
+	default:
+		return "other";
+	}
+}
+
+/*
  * Create and queue a new request.
  */
 static void
@@ -669,6 +836,11 @@ http_req_new(unsigned int id, char *uri, char *modified_since, char *rsync,
 	char *host, *port, *path;
 
 	if (http_parse_uri(uri, &host, &port, &path) == -1) {
+		/* RP measurement: request fails before any connection */
+		char pbuf[RPLOG_PREFIX_MAX];
+
+		rplog("http", "http_fail", "%s stage=uri err=\"invalid URI\" "
+		    "total_us=0", rp_prefix(pbuf, sizeof(pbuf), rsync, id, uri));
 		free(uri);
 		free(modified_since);
 		free(rsync);
@@ -754,6 +926,8 @@ http_req_schedule(struct http_request *req)
 	struct http_connection *conn;
 
 	TAILQ_REMOVE(&queue, req, entry);
+	/* RP measurement: reset if requeued below */
+	req->rp_sched = getmonotime_ns();
 
 	/* check list of idle connections first */
 	LIST_FOREACH(conn, &idle, entry) {
@@ -809,6 +983,7 @@ http_inflate_new(struct http_connection *conn)
 	return 0;
 
  fail:
+	rp_fail(conn, "inflate", "decompression initialisation failed");
 	warnx("%s: decompression initialisation failed", conn_info(conn));
 	if (zctx != NULL)
 		free(zctx->zbuf);
@@ -867,6 +1042,11 @@ http_inflate_data(struct http_connection *conn)
 		break;
 	default:
 		if (zctx->zs.msg != NULL)
+			rp_fail(conn, "inflate", "inflate failed: %s",
+			    zctx->zs.msg);
+		else
+			rp_fail(conn, "inflate", "inflate failed error %d", rv);
+		if (zctx->zs.msg != NULL)
 			warnx("%s: inflate failed: %s", conn_info(conn),
 			    zctx->zs.msg);
 		else
@@ -893,6 +1073,7 @@ http_inflate_advance(struct http_connection *conn)
 	/* adjust compressed input buffer */
 	conn->bufpos -= bsz;
 	conn->iosz -= bsz;
+	conn->rp_wire += bsz;	/* RP: compressed bytes consumed */
 	memmove(conn->buf, conn->buf + bsz, conn->bufpos);
 
 	if (zctx->zdone) {
@@ -904,6 +1085,8 @@ http_inflate_advance(struct http_connection *conn)
 		if (conn->iosz == 0) {
 			if (!conn->chunked) {
 				if (conn->bufpos != 0) {
+					rp_fail(conn, "inflate", "trailing data "
+					    "after compressed transfer");
 					warnx("%s: trailing data after "
 					    "compressed transfer",
 					    conn_info(conn));
@@ -915,6 +1098,7 @@ http_inflate_advance(struct http_connection *conn)
 				return http_read(conn);
 			}
 		} else {
+			rp_fail(conn, "inflate", "inflate extra data after end");
 			warnx("%s: inflate extra data after end",
 			    conn_info(conn));
 			return http_failed(conn);
@@ -953,6 +1137,7 @@ http_new(struct http_request *req)
 	if (proxy.proxyhost != NULL) {
 		if (http_resolv(req, &conn->res0, proxy.proxyhost,
 		    proxy.proxyport) == -1) {
+			rp_req_fail(req, "dns", 0, rp_dns_err);
 			http_req_fail(req->id);
 			http_free(conn);
 			return;
@@ -960,6 +1145,7 @@ http_new(struct http_request *req)
 	} else {
 		if (http_resolv(req, &conn->res0, conn->host,
 		    conn->port) == -1) {
+			rp_req_fail(req, "dns", 0, rp_dns_err);
 			http_req_fail(req->id);
 			http_free(conn);
 			return;
@@ -1030,6 +1216,18 @@ http_done(struct http_connection *conn, enum http_result res)
 	conn->idle_time = getmonotime() + HTTP_IDLE_TIMEOUT;
 
 	if (conn->req) {
+		/*
+		 * RP measurement: bytes is the body handed to the parent
+		 * (decoded), wire_bytes the body read off the connection
+		 * (before inflate, without chunk framing).
+		 */
+		char pbuf[RPLOG_PREFIX_MAX], tbuf[64];
+
+		rplog("http", "http_done",
+		    "%s status=%d bytes=%zu wire_bytes=%zu%s",
+		    rp_req_prefix(pbuf, sizeof(pbuf), conn->req), conn->status,
+		    conn->totalsz, conn->rp_wire,
+		    rp_times(tbuf, sizeof(tbuf), conn->req));
 		http_req_done(conn->req->id, res, conn->last_modified);
 		http_req_free(conn->req);
 		conn->req = NULL;
@@ -1043,6 +1241,7 @@ http_done(struct http_connection *conn, enum http_result res)
 
 	/* reset connection parameters in preparation for a next request */
 	conn->totalsz = 0;
+	conn->rp_wire = 0;
 	conn->was_gzipped = 0;
 	conn->status = 0;
 	conn->keep_alive = 0;
@@ -1063,10 +1262,17 @@ http_failed(struct http_connection *conn)
 	conn->state = STATE_FREE;
 
 	if (conn->req) {
+		/* RP measurement: stage "unknown" means a path was missed */
+		rp_req_fail(conn->req,
+		    conn->rp_stage != NULL ? conn->rp_stage : "unknown",
+		    conn->rp_fail_tried, conn->rp_err);
 		http_req_fail(conn->req->id);
 		http_req_free(conn->req);
 		conn->req = NULL;
 	}
+	conn->rp_stage = NULL;
+	conn->rp_err[0] = '\0';
+	conn->rp_fail_tried = 0;
 
 	return DONE;
 }
@@ -1138,9 +1344,11 @@ http_connect(struct http_connection *conn)
 		int fd, save_errno;
 
 		res = conn->res;
+		conn->rp_conn_start = getmonotime_ns();
 		fd = socket(res->ai_family,
 		    res->ai_socktype | SOCK_NONBLOCK, res->ai_protocol);
 		if (fd == -1) {
+			rp_conn_end(conn, "socket", errno);
 			cause = "socket";
 			continue;
 		}
@@ -1150,6 +1358,7 @@ http_connect(struct http_connection *conn)
 			if (bind(conn->fd, (struct sockaddr *)&http_bindaddr,
 			    res->ai_addrlen) == -1) {
 				save_errno = errno;
+				rp_conn_end(conn, "bind", save_errno);
 				close(conn->fd);
 				conn->fd = -1;
 				errno = save_errno;
@@ -1164,6 +1373,7 @@ http_connect(struct http_connection *conn)
 				return WANT_POLLOUT;
 			} else {
 				save_errno = errno;
+				rp_conn_end(conn, "connect", save_errno);
 				close(conn->fd);
 				conn->fd = -1;
 				errno = save_errno;
@@ -1172,10 +1382,19 @@ http_connect(struct http_connection *conn)
 			}
 		}
 
+		rp_conn_end(conn, NULL, 0);
 		break;	/* okay we got one */
 	}
 
 	if (conn->fd == -1) {
+		/*
+		 * RP measurement: only the stage is recorded; http_fail prints
+		 * no err for it, the reasons are in the conn_fail lines,
+		 * one per address; tried=N counts them.
+		 */
+		conn->rp_stage = "connect";
+		conn->rp_err[0] = '\0';
+		conn->rp_fail_tried = conn->rp_tried;
 		if (cause != NULL) {
 			conn->res = res;
 			warn("%s: %s", conn_info(conn), cause);
@@ -1197,15 +1416,18 @@ http_finish_connect(struct http_connection *conn)
 
 	len = sizeof(error);
 	if (getsockopt(conn->fd, SOL_SOCKET, SO_ERROR, &error, &len) == -1) {
+		rp_conn_end(conn, "getsockopt SO_ERROR", errno);
 		warn("%s: getsockopt SO_ERROR", conn_info(conn));
 		return http_connect_failed(conn);
 	}
 	if (error != 0) {
 		errno = error;
+		rp_conn_end(conn, "connect", error);
 		warn("%s: connect", conn_info(conn));
 		return http_connect_failed(conn);
 	}
 
+	rp_conn_end(conn, NULL, 0);
 	return http_connect_done(conn);
 }
 
@@ -1215,19 +1437,37 @@ http_finish_connect(struct http_connection *conn)
 static enum res
 http_tls_connect(struct http_connection *conn)
 {
+	char rperr[256];
+
 	assert(conn->state == STATE_CONNECT);
 	conn->state = STATE_TLSCONNECT;
+	conn->rp_tls_start = getmonotime_ns();
 
 	if ((conn->tls = tls_client()) == NULL) {
+		int saved_errno = errno;
+
+		snprintf(rperr, sizeof(rperr), "tls_client: %s",
+		    strerror(saved_errno));
+		rp_tls_end(conn, rperr);
+		rp_fail(conn, "tls", "%s", rperr);
+		errno = saved_errno;
 		warn("tls_client");
 		return http_failed(conn);
 	}
 	if (tls_configure(conn->tls, tls_config) == -1) {
+		snprintf(rperr, sizeof(rperr), "TLS configuration: %s",
+		    rp_tls_error(conn->tls));
+		rp_tls_end(conn, rperr);
+		rp_fail(conn, "tls", "%s", rperr);
 		warnx("%s: TLS configuration: %s", conn_info(conn),
 		    tls_error(conn->tls));
 		return http_failed(conn);
 	}
 	if (tls_connect_socket(conn->tls, conn->fd, conn->host) == -1) {
+		snprintf(rperr, sizeof(rperr), "TLS connect: %s",
+		    rp_tls_error(conn->tls));
+		rp_tls_end(conn, rperr);
+		rp_fail(conn, "tls", "%s", rperr);
 		warnx("%s: TLS connect: %s", conn_info(conn),
 		    tls_error(conn->tls));
 		return http_failed(conn);
@@ -1242,8 +1482,14 @@ http_tls_connect(struct http_connection *conn)
 static enum res
 http_tls_handshake(struct http_connection *conn)
 {
+	char rperr[256];
+
 	switch (tls_handshake(conn->tls)) {
 	case -1:
+		snprintf(rperr, sizeof(rperr), "TLS handshake: %s",
+		    rp_tls_error(conn->tls));
+		rp_tls_end(conn, rperr);
+		rp_fail(conn, "tls", "%s", rperr);
 		warnx("%s: TLS handshake: %s", conn_info(conn),
 		    tls_error(conn->tls));
 		return http_failed(conn);
@@ -1253,6 +1499,7 @@ http_tls_handshake(struct http_connection *conn)
 		return WANT_POLLOUT;
 	}
 
+	rp_tls_end(conn, NULL);
 	return http_request(conn);
 }
 
@@ -1301,6 +1548,21 @@ http_request(struct http_connection *conn)
 
 	assert(conn->state == STATE_IDLE || conn->state == STATE_TLSCONNECT);
 	conn->state = STATE_REQUEST;
+
+	/*
+	 * RP measurement: both the reuse path (http_req_schedule) and the
+	 * new connection path (TLS handshake done) end up here.
+	 */
+	{
+		char pbuf[RPLOG_PREFIX_MAX], ip[NI_MAXHOST];
+
+		conn->req->rp_sent = getmonotime_ns();
+		strlcpy(ip, ip_info(conn), sizeof(ip));
+		rplog("http", "http_req", "%s ip=%s reused=%d",
+		    rp_req_prefix(pbuf, sizeof(pbuf), conn->req), ip,
+		    conn->rp_nreq > 0);
+		conn->rp_nreq++;
+	}
 
 	/*
 	 * Send port number only if it's specified and does not equal
@@ -1378,6 +1640,7 @@ http_parse_status(struct http_connection *conn, char *buf)
 
 	cp = strchr(buf, ' ');
 	if (cp == NULL) {
+		rp_fail(conn, "parse", "improper status line");
 		warnx("Improper response from %s", conn_info(conn));
 		return -1;
 	} else
@@ -1387,6 +1650,7 @@ http_parse_status(struct http_connection *conn, char *buf)
 	status = strtonum(ststr, 100, 599, &errstr);
 	if (errstr != NULL) {
 		strnvis(gerror, cp, sizeof gerror, VIS_SAFE);
+		rp_fail(conn, "parse", "bad status: %s", gerror);
 		warnx("Error retrieving %s: %s", conn_info(conn),
 		    gerror);
 		return -1;
@@ -1399,6 +1663,7 @@ http_parse_status(struct http_connection *conn, char *buf)
 	case 307:	/* Redirect: temporary redirect */
 	case 308:	/* Redirect: permanent redirect */
 		if (conn->req->redirect_loop++ > 10) {
+			rp_fail(conn, "redirect", "too many redirections");
 			warnx("%s: Too many redirections requested",
 			    conn_info(conn));
 			return -1;
@@ -1411,6 +1676,7 @@ http_parse_status(struct http_connection *conn, char *buf)
 		break;
 	default:
 		strnvis(gerror, cp, sizeof gerror, VIS_SAFE);
+		rp_fail(conn, "status", "%s", gerror);
 		warnx("Error retrieving %s: %s", conn_info(conn),
 		    gerror);
 		return -1;
@@ -1472,6 +1738,22 @@ http_redirect(struct http_connection *conn)
 		if ((rsync = strdup(conn->req->rsync)) == NULL)
 			err(1, NULL);
 
+	/*
+	 * RP measurement: the 3xx response ends this request here, once its
+	 * header is parsed; the body that follows is discarded, so bytes=0
+	 * and wire_bytes=0.
+	 * location is the resolved absolute URI that is requested next.
+	 */
+	{
+		char pbuf[RPLOG_PREFIX_MAX], lbuf[RPLOG_URI_MAX], tbuf[64];
+
+		rplog("http", "http_done",
+		    "%s status=%d bytes=0 wire_bytes=0%s location=\"%s\"",
+		    rp_req_prefix(pbuf, sizeof(pbuf), conn->req), conn->status,
+		    rp_times(tbuf, sizeof(tbuf), conn->req),
+		    rplog_str(lbuf, sizeof(lbuf), uri));
+	}
+
 	logx("redirect to %s", http_info(uri));
 	http_req_new(conn->req->id, uri, mod_since, rsync,
 	    conn->req->redirect_loop, outfd);
@@ -1499,11 +1781,14 @@ http_parse_header(struct http_connection *conn, char *buf)
 	if (*cp == '\0') {
 		/* check consistency of header fields */
 		if (http_isredirect(conn) && conn->redir_uri == NULL) {
+			rp_fail(conn, "redirect", "redirect with no location");
 			warnx("%s: redirect with no location",
 			    http_info(conn->req->uri));
 			return -1;
 		}
 		if (conn->iosz != 0 && conn->chunked) {
+			rp_fail(conn, "parse", "Content-Length set with "
+			    "Transfer-Encoding: chunked");
 			warnx("%s: mutually exclusive, Content-Length set with"
 			    "Transfer-Encoding: chunked", conn_info(conn));
 			return -1;
@@ -1511,6 +1796,7 @@ http_parse_header(struct http_connection *conn, char *buf)
 		if (http_isbodyless(conn)) {
 			if (conn->bufpos != 0) {
 				/* no pipelining so no extra data */
+				rp_fail(conn, "parse", "unexpected trailing data");
 				warnx("%s: unexpected trailing data",
 				    conn_info(conn));
 				return -1;
@@ -1524,6 +1810,7 @@ http_parse_header(struct http_connection *conn, char *buf)
 		cp += strspn(cp, " \t");
 		conn->iosz = strtonum(cp, 0, MAX_CONTENTLEN, &errstr);
 		if (errstr != NULL) {
+			rp_fail(conn, "parse", "Content-Length is %s", errstr);
 			warnx("Content-Length of %s is %s",
 			    conn_info(conn), errstr);
 			return -1;
@@ -1572,6 +1859,8 @@ http_parse_header(struct http_connection *conn, char *buf)
 		if (!valid_origin(redirurl, conn->req->uri)) {
 			char redirbuf[200];
 
+			rp_fail(conn, "redirect", "cross origin redirect to %s",
+			    redirurl);
 			(void)strlcpy(redirbuf, http_info(redirurl),
 			    sizeof(redirbuf));
 			warnx("%s: cross origin redirect to %s",
@@ -1683,12 +1972,14 @@ http_read(struct http_connection *conn)
 
 read_more:
 	if (conn->bufpos >= conn->bufsz) {
+		rp_fail(conn, "read", "read buffer full");
 		warnx("%s: read buffer full", conn_info(conn));
 		return http_failed(conn);
 	}
 	s = tls_read(conn->tls, conn->buf + conn->bufpos,
 	    conn->bufsz - conn->bufpos);
 	if (s == -1) {
+		rp_fail(conn, "read", "TLS read: %s", rp_tls_error(conn->tls));
 		warnx("%s: TLS read: %s", conn_info(conn),
 		    tls_error(conn->tls));
 		return http_failed(conn);
@@ -1699,6 +1990,7 @@ read_more:
 	}
 
 	if (s == 0) {
+		rp_fail(conn, "read", "short read, connection closed");
 		if (conn->req)
 			warnx("%s: short read, connection closed",
 			    conn_info(conn));
@@ -1737,6 +2029,7 @@ again:
 			conn->state = STATE_CONNECT;
 			return http_tls_connect(conn);
 		}
+		rp_fail(conn, "proxy", "proxy status %d", conn->status);
 		return http_failed(conn);
 	case STATE_RESPONSE_STATUS:
 		buf = http_get_line(conn);
@@ -1769,6 +2062,7 @@ again:
 		}
 
 		conn->totalsz = 0;
+		conn->rp_wire = 0;
 
 		/* Check status header and decide what to do next */
 		if (http_isok(conn) || http_isredirect(conn)) {
@@ -1786,6 +2080,7 @@ again:
 			return http_done(conn, HTTP_NOT_MOD);
 		}
 
+		rp_fail(conn, "status", "unexpected status %d", conn->status);
 		return http_failed(conn);
 	case STATE_RESPONSE_DATA:
 		if (conn->bufpos != conn->bufsz &&
@@ -1820,6 +2115,7 @@ again:
 		if (buf == NULL)
 			goto read_more;
 		if (http_parse_chunked(conn, buf) != 0) {
+			rp_fail(conn, "parse", "bad chunk encoding");
 			warnx("%s: bad chunk encoding", conn_info(conn));
 			free(buf);
 			return http_failed(conn);
@@ -1841,6 +2137,7 @@ again:
 			goto read_more;
 		/* expect empty line to finish a chunk of data */
 		if (*buf != '\0') {
+			rp_fail(conn, "parse", "bad chunk encoding");
 			warnx("%s: bad chunk encoding", conn_info(conn));
 			free(buf);
 			return http_failed(conn);
@@ -1879,6 +2176,8 @@ http_write(struct http_connection *conn)
 		s = tls_write(conn->tls, conn->buf + conn->bufpos,
 		    conn->bufsz - conn->bufpos);
 		if (s == -1) {
+			rp_fail(conn, "write", "TLS write: %s",
+			    rp_tls_error(conn->tls));
 			warnx("%s: TLS write: %s", conn_info(conn),
 			    tls_error(conn->tls));
 			return http_failed(conn);
@@ -1912,17 +2211,20 @@ proxy_read(struct http_connection *conn)
 	int done;
 
 	if (conn->bufpos >= conn->bufsz) {
+		rp_fail(conn, "proxy", "read buffer full");
 		warnx("%s: read buffer full", conn_info(conn));
 		return http_failed(conn);
 	}
 	s = read(conn->fd, conn->buf + conn->bufpos,
 	    conn->bufsz - conn->bufpos);
 	if (s == -1) {
+		rp_fail(conn, "proxy", "read: %s", strerror(errno));
 		warn("%s: read", conn_info(conn));
 		return http_failed(conn);
 	}
 
 	if (s == 0) {
+		rp_fail(conn, "proxy", "short read, connection closed");
 		if (conn->req)
 			warnx("%s: short read, connection closed",
 			    conn_info(conn));
@@ -1960,6 +2262,7 @@ again:
 			conn->state = STATE_CONNECT;
 			return http_tls_connect(conn);
 		}
+		rp_fail(conn, "proxy", "proxy status %d", conn->status);
 		return http_failed(conn);
 	default:
 		errx(1, "unexpected http state");
@@ -1980,6 +2283,7 @@ proxy_write(struct http_connection *conn)
 	s = write(conn->fd, conn->buf + conn->bufpos,
 	    conn->bufsz - conn->bufpos);
 	if (s == -1) {
+		rp_fail(conn, "proxy", "write: %s", strerror(errno));
 		warn("%s: write", conn_info(conn));
 		return http_failed(conn);
 	}
@@ -2045,12 +2349,15 @@ data_write(struct http_connection *conn)
 
 	s = write(conn->req->outfd, conn->buf, bsz);
 	if (s == -1) {
+		rp_fail(conn, "output", "data write: %s", strerror(errno));
 		warn("%s: data write", conn_info(conn));
 		return http_failed(conn);
 	}
 
 	conn->totalsz += s;
+	conn->rp_wire += s;	/* RP: not compressed, consumed as is */
 	if (conn->totalsz > MAX_CONTENTLEN) {
+		rp_fail(conn, "size", "too much data offered");
 		warn("%s: too much data offered", conn_info(conn));
 		return http_failed(conn);
 	}
@@ -2062,6 +2369,7 @@ data_write(struct http_connection *conn)
 	/* check if regular file transfer is finished */
 	if (!conn->chunked && conn->iosz == 0) {
 		if (conn->bufpos != 0) {
+			rp_fail(conn, "parse", "trailing data after transfer");
 			warnx("%s: trailing data after transfer",
 			    conn_info(conn));
 			return http_failed(conn);
@@ -2103,12 +2411,14 @@ data_inflate_write(struct http_connection *conn)
 
 	s = write(conn->req->outfd, zctx->zbuf, zctx->zbufpos);
 	if (s == -1) {
+		rp_fail(conn, "output", "data write: %s", strerror(errno));
 		warn("%s: data write", conn_info(conn));
 		return http_failed(conn);
 	}
 
 	conn->totalsz += s;
 	if (conn->totalsz > MAX_CONTENTLEN) {
+		rp_fail(conn, "size", "too much decompressed data offered");
 		warn("%s: too much decompressed data offered", conn_info(conn));
 		return http_failed(conn);
 	}
@@ -2378,10 +2688,15 @@ proc_http(char *bind_addr, int fd)
 			else if (conn->io_time != 0 && conn->io_time <= now) {
 				conn->io_time = 0;
 				if (conn->state == STATE_CONNECT) {
+					rp_conn_end(conn, "connect timeout", 0);
 					warnx("%s: connect timeout",
 					    conn_info(conn));
 					http_do(conn, http_connect_failed);
 				} else {
+					if (conn->state == STATE_TLSCONNECT)
+						rp_tls_end(conn, "timeout");
+					rp_fail(conn, "timeout", "%s timeout",
+					    rp_state_phase(conn->state));
 					warnx("%s: timeout, connection closed",
 					    conn_info(conn));
 					http_do(conn, http_failed);
