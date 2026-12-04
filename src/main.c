@@ -42,6 +42,7 @@
 #include <syslog.h>
 #include <time.h>
 #include <unistd.h>
+#include <vis.h>
 
 #include <imsg.h>
 
@@ -187,6 +188,67 @@ rplog(const char *proc, const char *event, const char *fmt, ...)
 		;	/* best effort, nothing to do */
  out:
 	errno = saved_errno;
+}
+
+/*
+ * RP measurement: escape an untrusted string for a quoted "..." rplog()
+ * value, into the caller's buf (bufsz >= 4); NULL gives "". Each
+ * character is first encoded like strnvis(VIS_SAFE) does (so '\\' becomes
+ * "\\\\" and e.g. 0xa2 becomes "\M-\""), then any '"', '\n', '\r', '\t',
+ * '\b' or '\a' left in that encoding, which VIS_SAFE passes through,
+ * becomes \" \n \r \t \b \a. vis encodes 0x1c, 0x9c and 0xdc as "\^\",
+ * "\M^\" and "\M-\", ending in a lone backslash that would pair up with
+ * the next escape (e.g. "\M-\" + "\"" reads as "\M-\\" + '"'), so those
+ * get vis' octal form "\034" / "\234" / "\334" instead. The result has no
+ * quote or line break, and every backslash starts a complete sequence.
+ * Only bufsz limits the length; if the value had to be cut, it ends in
+ * "..." and no escape sequence is split.
+ */
+const char *
+rplog_str(char *buf, size_t bufsz, const char *s)
+{
+	char		 v[8], piece[16];
+	const char	*p;
+	size_t		 n = 0, safe = 0, plen;
+
+	if (bufsz < 4)
+		errx(1, "rplog_str: buffer too small");
+	buf[0] = '\0';
+	if (s == NULL)
+		return buf;
+
+	for (; *s != '\0'; s++) {
+		/* at most 4 characters, e.g. \M^A, \M-a or \334 */
+		vis(v, (unsigned char)*s, VIS_SAFE, (unsigned char)s[1]);
+		plen = strlen(v);
+		if (plen > 2 && v[plen - 1] == '\\')
+			vis(v, (unsigned char)*s, VIS_SAFE | VIS_OCTAL,
+			    (unsigned char)s[1]);
+		for (p = v, plen = 0; *p != '\0'; p++) {
+			switch (*p) {
+			case '"':  piece[plen++] = '\\'; piece[plen++] = '"'; break;
+			case '\n': piece[plen++] = '\\'; piece[plen++] = 'n'; break;
+			case '\r': piece[plen++] = '\\'; piece[plen++] = 'r'; break;
+			case '\t': piece[plen++] = '\\'; piece[plen++] = 't'; break;
+			case '\b': piece[plen++] = '\\'; piece[plen++] = 'b'; break;
+			case '\a': piece[plen++] = '\\'; piece[plen++] = 'a'; break;
+			default:   piece[plen++] = *p; break;
+			}
+		}
+		piece[plen] = '\0';
+
+		if (n + plen > bufsz - 1) {
+			/* cut at the last piece boundary that leaves room */
+			memcpy(buf + safe, "...", 4);
+			return buf;
+		}
+		memcpy(buf + n, piece, plen + 1);
+		n += plen;
+		if (n <= bufsz - 4)
+			safe = n;
+	}
+
+	return buf;
 }
 
 /*

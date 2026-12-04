@@ -1024,6 +1024,7 @@ time_t		 getmonotime(void);
 uint64_t	 getmonotime_ns(void);
 void		 rplog(const char *, const char *, const char *, ...)
 		    __attribute__((format(printf, 3, 4)));
+const char	*rplog_str(char *, size_t, const char *);
 time_t		 get_current_time(void);
 
 int	mkpath(const char *);
