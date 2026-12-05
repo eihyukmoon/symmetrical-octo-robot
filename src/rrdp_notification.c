@@ -63,6 +63,9 @@ struct notification_xml {
 	long long		 min_serial;
 	int			 version;
 	enum notification_scope	 scope;
+	/* RP measurement: reason of the notification_done() decision */
+	const char		*rp_reason;
+	int			 rp_serial_decreased;
 };
 
 static void	free_delta(struct delta_item *);
@@ -524,41 +527,59 @@ notification_done(struct notification_xml *nxml, char *last_mod)
 
 	/* check the that the session_id was valid and still the same */
 	if (nxml->repository->session_id == NULL ||
-	    strcmp(nxml->session_id, nxml->repository->session_id) != 0)
+	    strcmp(nxml->session_id, nxml->repository->session_id) != 0) {
+		nxml->rp_reason = "new_session";
 		goto snapshot;
+	}
 
 	/* if repository serial is 0 fall back to snapshot */
-	if (nxml->repository->serial == 0)
+	if (nxml->repository->serial == 0) {
+		nxml->rp_reason = "zero_serial";
 		goto snapshot;
+	}
 
 	/* check that all needed deltas are available and valid */
-	if (!notification_check_deltas(nxml))
+	if (!notification_check_deltas(nxml)) {
+		nxml->rp_reason = "delta_check_failed";
 		goto snapshot;
+	}
 
-	if (nxml->repository->serial > nxml->serial)
+	if (nxml->repository->serial > nxml->serial) {
 		warnx("%s: serial number decreased from %lld to %lld",
 		    nxml->notifyuri, nxml->repository->serial, nxml->serial);
+		nxml->rp_serial_decreased = 1;
+	}
 
 	/* if our serial is equal or plus 2, the repo is up to date */
 	if (nxml->repository->serial >= nxml->serial &&
 	    nxml->repository->serial - nxml->serial <= 2) {
+		nxml->rp_reason = nxml->repository->serial == nxml->serial ?
+		    "same_serial" : "ahead_within_2";
 		nxml->current->serial = nxml->repository->serial;
 		return NOTIFICATION;
 	}
 
 	/* it makes no sense to process too many deltas */
-	if (nxml->serial - nxml->repository->serial > MAX_RRDP_DELTAS)
+	if (nxml->serial - nxml->repository->serial > MAX_RRDP_DELTAS) {
+		nxml->rp_reason = "too_many_deltas";
 		goto snapshot;
+	}
 
 	/* no deltas queued */
-	if (TAILQ_EMPTY(&nxml->delta_q))
+	if (TAILQ_EMPTY(&nxml->delta_q)) {
+		nxml->rp_reason = "no_deltas";
 		goto snapshot;
+	}
 
 	/* first possible delta is no match */
-	if (nxml->repository->serial + 1 != TAILQ_FIRST(&nxml->delta_q)->serial)
+	if (nxml->repository->serial + 1 !=
+	    TAILQ_FIRST(&nxml->delta_q)->serial) {
+		nxml->rp_reason = "first_delta_gap";
 		goto snapshot;
+	}
 
 	/* update via delta possible */
+	nxml->rp_reason = "delta_ok";
 	nxml->current->serial = nxml->repository->serial;
 	nxml->repository->serial = nxml->serial;
 	return DELTA;
@@ -616,6 +637,44 @@ notification_delta_done(struct notification_xml *nxml)
 	assert(!TAILQ_EMPTY(&nxml->delta_q) ||
 	    nxml->serial == nxml->current->serial);
 	return TAILQ_EMPTY(&nxml->delta_q);
+}
+
+/*
+ * RP measurement: what the parsed notification announced. Call before
+ * notification_done(), which drops the deltas that are not needed.
+ * ndeltas is the number of deltas kept by start_delta_elem(), which
+ * already skips deltas outside the last MAX_RRDP_DELTAS serials, so it
+ * can be lower than the number listed in the XML. min/max are their
+ * lowest and highest serial (0 if there are none).
+ */
+void
+notification_rp_info(struct notification_xml *nxml, const char **session,
+    long long *serial, size_t *ndeltas, long long *min, long long *max)
+{
+	struct delta_item *d;
+
+	*session = nxml->session_id;
+	*serial = nxml->serial;
+	*ndeltas = 0;
+	*min = *max = 0;
+	TAILQ_FOREACH(d, &nxml->delta_q, q)
+		(*ndeltas)++;
+	/* delta_q is sorted by serial, see add_delta() */
+	if (!TAILQ_EMPTY(&nxml->delta_q)) {
+		*min = TAILQ_FIRST(&nxml->delta_q)->serial;
+		*max = TAILQ_LAST(&nxml->delta_q, delta_q)->serial;
+	}
+}
+
+/*
+ * RP measurement: the reason of the last notification_done() decision,
+ * decreased is set if the serial number decreased warning was given.
+ */
+const char *
+notification_rp_reason(struct notification_xml *nxml, int *decreased)
+{
+	*decreased = nxml->rp_serial_decreased;
+	return nxml->rp_reason != NULL ? nxml->rp_reason : "unknown";
 }
 
 /* Used in regress. */

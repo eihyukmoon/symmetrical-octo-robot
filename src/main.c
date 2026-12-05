@@ -448,7 +448,7 @@ rrdp_file_resp(unsigned int id, int ok)
 
 void
 rrdp_fetch(unsigned int id, const char *uri, const char *local,
-    struct rrdp_session *s)
+    const char *ppuri, struct rrdp_session *s)
 {
 	enum rrdp_msg type = RRDP_START;
 	struct ibuf *b;
@@ -459,6 +459,8 @@ rrdp_fetch(unsigned int id, const char *uri, const char *local,
 	io_simple_buffer(b, &id, sizeof(id));
 	io_str_buffer(b, local);
 	io_str_buffer(b, uri);
+	/* RP measurement: PP rsync URI of the rrdprepo, read by rrdp.c */
+	io_opt_str_buffer(b, ppuri);
 	c = (s->session_id != NULL);
 	io_simple_buffer(b, &c, sizeof(c));
 

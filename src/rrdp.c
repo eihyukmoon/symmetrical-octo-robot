@@ -23,6 +23,8 @@
 #include <fcntl.h>
 #include <limits.h>
 #include <poll.h>
+#include <stdarg.h>
+#include <stdio.h>
 #include <string.h>
 #include <unistd.h>
 #include <imsg.h>
@@ -52,6 +54,14 @@ struct rrdp {
 	char			*notifyuri;
 	char			*local;
 	char			*last_mod;
+	/*
+	 * RP measurement: repouri (rsync base URI) of the PP whose
+	 * repo_lookup() created the rrdprepo, sent with RRDP_START. If
+	 * several PPs share the notification URI (e.g. APNIC repository
+	 * and member_repository) only that first PP is named here.
+	 */
+	char			*ppuri;
+	char			 rp_err[256];	/* first parse/digest error */
 
 	struct pollfd		*pfd;
 	int			 infd;
@@ -179,8 +189,138 @@ rrdp_publish_file(struct rrdp *s, struct publish_xml *pxml,
 	}
 }
 
+/*
+ * RP measurement: rrdp_* lines, all start with
+ * rsync="<ppuri>" id=<rrdprepo id> notify="<notification URI>".
+ */
+#define RPLOG_URI_MAX	512
+
+static void __attribute__((format(printf, 3, 4)))
+rp_log(const struct rrdp *s, const char *event, const char *fmt, ...)
+{
+	char	 pbuf[RPLOG_URI_MAX], nbuf[RPLOG_URI_MAX], extra[2048];
+	va_list	 ap;
+
+	va_start(ap, fmt);
+	vsnprintf(extra, sizeof(extra), fmt, ap);
+	va_end(ap);
+
+	rplog("rrdp", event, "rsync=\"%s\" id=%u notify=\"%s\" %s",
+	    rplog_str(pbuf, sizeof(pbuf), s->ppuri), s->id,
+	    rplog_str(nbuf, sizeof(nbuf), s->notifyuri), extra);
+}
+
+/* Remember the first error of the current request for rrdp_fallback. */
+static void __attribute__((format(printf, 2, 3)))
+rp_set_err(struct rrdp *s, const char *fmt, ...)
+{
+	va_list	 ap;
+
+	if (s->rp_err[0] != '\0')
+		return;
+	va_start(ap, fmt);
+	vsnprintf(s->rp_err, sizeof(s->rp_err), fmt, ap);
+	va_end(ap);
+}
+
+/*
+ * Why the current request failed: HTTP first (a failed transfer also
+ * breaks the digest), then parse/digest errors, then rejected files.
+ */
+static const char *
+rp_fail_err(const struct rrdp *s, char *buf, size_t bufsz)
+{
+	if (s->aborted)
+		snprintf(buf, bufsz, "aborted");
+	else if (s->res == HTTP_FAILED)
+		snprintf(buf, bufsz, "http failed");
+	else if (s->res == HTTP_NOT_MOD)
+		snprintf(buf, bufsz, "http not modified");
+	else if (s->rp_err[0] != '\0')
+		snprintf(buf, bufsz, "%s", s->rp_err);
+	else if (s->file_failed > 0)
+		snprintf(buf, bufsz, "%u files rejected", s->file_failed);
+	else
+		snprintf(buf, bufsz, "unknown");
+	return buf;
+}
+
+static const char *
+rp_task(enum rrdp_task task)
+{
+	switch (task) {
+	case NOTIFICATION:
+		return "notification";
+	case SNAPSHOT:
+		return "snapshot";
+	case DELTA:
+		return "delta";
+	}
+	return "unknown";
+}
+
+/* rrdp_end result=ok */
 static void
-rrdp_new(unsigned int id, char *local, char *notify, struct rrdp_session *state)
+rp_end_ok(const struct rrdp *s, const char *method, long long serial)
+{
+	rp_log(s, "rrdp_end", "result=ok serial=%lld method=%s", serial,
+	    method);
+}
+
+/*
+ * rrdp_end result=fail: nothing new was taken over, so serial is empty;
+ * method is the task that failed (notification, snapshot or delta).
+ */
+static void
+rp_end_fail(const struct rrdp *s)
+{
+	char	 ebuf[256], eesc[512];
+
+	rp_log(s, "rrdp_end", "result=fail serial= method=%s%s err=\"%s\"",
+	    rp_task(s->task), s->aborted ? " aborted=1" : "",
+	    rplog_str(eesc, sizeof(eesc), rp_fail_err(s, ebuf, sizeof(ebuf))));
+}
+
+/* rrdp_notif and rrdp_decide after notification_done() */
+static void
+rp_notif(const struct rrdp *s, const char *session, long long serial,
+    size_t ndeltas, long long dmin, long long dmax,
+    const char *lsession, long long lserial)
+{
+	char	 sbuf[256], lbuf[256], minbuf[32] = "", maxbuf[32] = "";
+
+	if (ndeltas > 0) {
+		snprintf(minbuf, sizeof(minbuf), "%lld", dmin);
+		snprintf(maxbuf, sizeof(maxbuf), "%lld", dmax);
+	}
+	rp_log(s, "rrdp_notif", "session=\"%s\" serial=%lld deltas=%zu "
+	    "delta_min=%s delta_max=%s local_session=\"%s\" local_serial=%lld",
+	    rplog_str(sbuf, sizeof(sbuf), session), serial, ndeltas, minbuf,
+	    maxbuf, rplog_str(lbuf, sizeof(lbuf), lsession), lserial);
+}
+
+static void
+rp_decide(const struct rrdp *s)
+{
+	const char	*reason;
+	char		 dbuf[96] = "";
+	int		 decreased;
+
+	reason = notification_rp_reason(s->nxml, &decreased);
+	if (s->task == DELTA)
+		/* current->serial is the local serial, repository->serial
+		 * the target, see notification_done() */
+		snprintf(dbuf, sizeof(dbuf), " from=%lld to=%lld count=%lld",
+		    s->current->serial + 1, s->repository->serial,
+		    s->repository->serial - s->current->serial);
+	rp_log(s, "rrdp_decide", "decision=%s reason=%s%s%s",
+	    s->task == NOTIFICATION ? "up_to_date" : rp_task(s->task),
+	    reason, dbuf, decreased ? " serial_decreased=1" : "");
+}
+
+static void
+rrdp_new(unsigned int id, char *local, char *notify, char *ppuri,
+    struct rrdp_session *state)
 {
 	struct rrdp *s;
 
@@ -191,6 +331,7 @@ rrdp_new(unsigned int id, char *local, char *notify, struct rrdp_session *state)
 	s->id = id;
 	s->local = local;
 	s->notifyuri = notify;
+	s->ppuri = ppuri;
 	s->repository = state;
 	if ((s->current = calloc(1, sizeof(*s->current))) == NULL)
 		err(1, NULL);
@@ -223,6 +364,7 @@ rrdp_free(struct rrdp *s)
 		close(s->infd);
 	free(s->notifyuri);
 	free(s->local);
+	free(s->ppuri);
 	free(s->last_mod);
 	rrdp_session_free(s->repository);
 	rrdp_session_free(s->current);
@@ -245,6 +387,16 @@ static void
 rrdp_failed(struct rrdp *s)
 {
 	unsigned int id = s->id;
+	char ebuf[256], eesc[512];
+
+	if (s->task == DELTA && !s->aborted)
+		/* RP measurement: current->serial is the failed delta */
+		rp_log(s, "rrdp_fallback", "failed_serial=%lld err=\"%s\"",
+		    s->current->serial, rplog_str(eesc, sizeof(eesc),
+		    rp_fail_err(s, ebuf, sizeof(ebuf))));
+	else
+		rp_end_fail(s);
+	s->rp_err[0] = '\0';
 
 	/* reset file state before retrying */
 	s->file_failed = 0;
@@ -273,6 +425,9 @@ static void
 rrdp_finished(struct rrdp *s)
 {
 	unsigned int id = s->id;
+	const char *rp_session;
+	long long rp_serial, rp_dmin, rp_dmax;
+	size_t rp_ndeltas;
 
 	/* check if all parts of the process have finished */
 	if ((s->state & RRDP_STATE_DONE) != RRDP_STATE_DONE)
@@ -300,6 +455,9 @@ rrdp_finished(struct rrdp *s)
 			warnx("%s: XML error at line %llu: %s", s->local,
 			    (unsigned long long)XML_GetCurrentLineNumber(p),
 			    XML_ErrorString(XML_GetErrorCode(p)));
+			rp_set_err(s, "XML error at line %llu: %s",
+			    (unsigned long long)XML_GetCurrentLineNumber(p),
+			    XML_ErrorString(XML_GetErrorCode(p)));
 			rrdp_failed(s);
 			return;
 		}
@@ -312,13 +470,21 @@ rrdp_finished(struct rrdp *s)
 
 		switch (s->task) {
 		case NOTIFICATION:
+			/* RP measurement: before notification_done() */
+			notification_rp_info(s->nxml, &rp_session, &rp_serial,
+			    &rp_ndeltas, &rp_dmin, &rp_dmax);
+			rp_notif(s, rp_session, rp_serial, rp_ndeltas, rp_dmin,
+			    rp_dmax, s->repository->session_id,
+			    s->repository->serial);
 			s->task = notification_done(s->nxml, s->last_mod);
 			s->last_mod = NULL;
+			rp_decide(s);
 			switch (s->task) {
 			case NOTIFICATION:
 				logx("%s: repository not modified (%s#%lld)",
 				    s->local, s->repository->session_id,
 				    s->repository->serial);
+				rp_end_ok(s, "up_to_date", s->current->serial);
 				/* no need to update state file */
 				rrdp_free(s);
 				rrdp_done(id, 1);
@@ -342,6 +508,7 @@ rrdp_finished(struct rrdp *s)
 			}
 			break;
 		case SNAPSHOT:
+			rp_end_ok(s, "snapshot", s->current->serial);
 			rrdp_state_send(s);
 			rrdp_free(s);
 			rrdp_done(id, 1);
@@ -349,6 +516,7 @@ rrdp_finished(struct rrdp *s)
 		case DELTA:
 			if (notification_delta_done(s->nxml)) {
 				/* finished */
+				rp_end_ok(s, "delta", s->current->serial);
 				rrdp_state_send(s);
 				rrdp_free(s);
 				rrdp_done(id, 1);
@@ -363,6 +531,10 @@ rrdp_finished(struct rrdp *s)
 	} else if (s->res == HTTP_NOT_MOD && s->task == NOTIFICATION) {
 		logx("%s: notification file not modified (%s#%lld)", s->local,
 		    s->repository->session_id, s->repository->serial);
+		/* RP measurement: 304, the notification was not parsed */
+		rp_log(s, "rrdp_decide",
+		    "decision=notification_not_modified reason=http_304");
+		rp_end_ok(s, "notification_not_modified", s->repository->serial);
 		/* no need to update state file */
 		rrdp_free(s);
 		rrdp_done(id, 1);
@@ -379,6 +551,11 @@ rrdp_abort_req(struct rrdp *s)
 	s->aborted = 1;
 	if (s->state == RRDP_STATE_REQ) {
 		/* nothing is pending, just abort */
+		/*
+		 * RP measurement: logged as fail, the parent already
+		 * failed the repo on timeout and ignores this RRDP_END.
+		 */
+		rp_end_fail(s);
 		rrdp_free(s);
 		rrdp_done(id, 1);
 		return;
@@ -403,7 +580,7 @@ static void
 rrdp_input_handler(struct ibuf *b)
 {
 	struct rrdp_session *state;
-	char *local, *notify, *last_mod;
+	char *local, *notify, *ppuri, *last_mod;
 	struct rrdp *s;
 	enum rrdp_msg type;
 	enum http_result res;
@@ -419,6 +596,8 @@ rrdp_input_handler(struct ibuf *b)
 			errx(1, "received unexpected fd");
 		io_read_str(b, &local);
 		io_read_str(b, &notify);
+		/* RP measurement: PP rsync URI, see rrdp_fetch() */
+		io_read_opt_str(b, &ppuri);
 		io_read_buf(b, &ok, sizeof(ok));
 		if (ok != 0) {
 			state = rrdp_session_read(b);
@@ -426,7 +605,7 @@ rrdp_input_handler(struct ibuf *b)
 			if ((state = calloc(1, sizeof(*state))) == NULL)
 				err(1, NULL);
 		}
-		rrdp_new(id, local, notify, state);
+		rrdp_new(id, local, notify, ppuri, state);
 		break;
 	case RRDP_HTTP_INI:
 		s = rrdp_get(id);
@@ -512,6 +691,7 @@ rrdp_data_handler(struct rrdp *s)
 			if (memcmp(s->hash, h, sizeof(s->hash)) != 0) {
 				s->state |= RRDP_STATE_PARSE_ERROR;
 				warnx("%s: bad message digest", s->local);
+				rp_set_err(s, "bad message digest");
 			}
 		}
 
@@ -526,6 +706,9 @@ rrdp_data_handler(struct rrdp *s)
 	if ((s->state & RRDP_STATE_PARSE_ERROR) == 0 &&
 	    XML_Parse(p, buf, len, 0) != XML_STATUS_OK) {
 		warnx("%s: parse error at line %llu: %s", s->local,
+		    (unsigned long long)XML_GetCurrentLineNumber(p),
+		    XML_ErrorString(XML_GetErrorCode(p)));
+		rp_set_err(s, "parse error at line %llu: %s",
 		    (unsigned long long)XML_GetCurrentLineNumber(p),
 		    XML_ErrorString(XML_GetErrorCode(p)));
 		s->state |= RRDP_STATE_PARSE_ERROR;

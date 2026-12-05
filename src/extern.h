@@ -963,7 +963,7 @@ void		 http_fetch(unsigned int, const char *, const char *,
 		    const char *, int);
 const char	*rrdp_ppuri(unsigned int);
 void		 rrdp_fetch(unsigned int, const char *, const char *,
-		    struct rrdp_session *);
+		    const char *, struct rrdp_session *);
 void		 rrdp_abort(unsigned int);
 void		 rrdp_http_done(unsigned int, enum http_result, const char *);
 

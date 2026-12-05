@@ -1119,7 +1119,7 @@ rrdp_get(const char *uri, const char *ppuri)
 
 	/* parse state and start the sync */
 	state = rrdp_session_parse(rr);
-	rrdp_fetch(rr->id, rr->notifyuri, rr->notifyuri, state);
+	rrdp_fetch(rr->id, rr->notifyuri, rr->notifyuri, rr->ppuri, state);
 	rrdp_session_free(state);
 
 	logx("%s: pulling from %s", rr->notifyuri, "network");

@@ -70,6 +70,12 @@ const char		*notification_get_next(struct notification_xml *,
 			    char *, size_t, enum rrdp_task);
 int			 notification_delta_done(struct notification_xml *);
 void			 log_notification_xml(struct notification_xml *);
+/* RP measurement */
+void			 notification_rp_info(struct notification_xml *,
+			    const char **, long long *, size_t *, long long *,
+			    long long *);
+const char		*notification_rp_reason(struct notification_xml *,
+			    int *);
 
 /* snapshot */
 struct snapshot_xml;
