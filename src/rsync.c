@@ -22,9 +22,11 @@
 #include <assert.h>
 #include <err.h>
 #include <errno.h>
+#include <fcntl.h>
 #include <poll.h>
 #include <resolv.h>
 #include <signal.h>
+#include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -49,6 +51,13 @@ struct rsync {
 	unsigned int		 id; /* identity of request */
 	pid_t			 pid; /* pid of process or 0 if unassociated */
 	int			 term_sent;
+	/* RP measurement */
+	char			*rp_pp; /* rsync base URI of uri */
+	uint64_t		 rp_queued; /* rsync_new() */
+	uint64_t		 rp_started; /* exec_rsync() */
+	int			 rp_errfd; /* read end of the child's stderr */
+	size_t			 rp_len; /* bytes in rp_line */
+	char			 rp_line[1024]; /* partial stderr line */
 };
 
 static TAILQ_HEAD(, rsync)	states = TAILQ_HEAD_INITIALIZER(states);
@@ -137,19 +146,150 @@ rsync_fixup_dest(char *destdir, char *compdir)
 	return fn;
 }
 
+/*
+ * RP measurement: rsync_* lines, all start with
+ * rsync="<rsync base URI of uri>" id=<rsyncrepo or tarepo id> uri="<uri>".
+ * The pid of the child is never logged.
+ */
+static void __attribute__((format(printf, 3, 4)))
+rp_log(const struct rsync *s, const char *event, const char *fmt, ...)
+{
+	char	 pbuf[RPLOG_URI_MAX], ubuf[RPLOG_URI_MAX], extra[2560];
+	va_list	 ap;
+
+	va_start(ap, fmt);
+	vsnprintf(extra, sizeof(extra), fmt, ap);
+	va_end(ap);
+
+	rplog("rsync", event, "rsync=\"%s\" id=%u uri=\"%s\"%s",
+	    rplog_str(pbuf, sizeof(pbuf), s->rp_pp), s->id,
+	    rplog_str(ubuf, sizeof(ubuf), s->uri), extra);
+}
+
+static uint64_t
+rp_since_us(uint64_t start)
+{
+	return (getmonotime_ns() - start) / 1000;
+}
+
+/* One rsync_stderr line from the partial line buffer. */
+static void
+rp_err_line(struct rsync *s)
+{
+	char	 lbuf[2048];
+
+	s->rp_line[s->rp_len] = '\0';
+	rp_log(s, "rsync_stderr", " line=\"%s\"",
+	    rplog_str(lbuf, sizeof(lbuf), s->rp_line));
+	s->rp_len = 0;
+}
+
+/* Close the stderr pipe, a last line without '\n' is logged too. */
+static void
+rp_err_close(struct rsync *s)
+{
+	if (s->rp_len > 0)
+		rp_err_line(s);
+	close(s->rp_errfd);
+	s->rp_errfd = -1;
+}
+
+/*
+ * Read what the child wrote to stderr: copy it unchanged to our stderr,
+ * so the output is the same as before, and log it line by line.
+ * Without final read until the pipe is empty. With final (the child
+ * was reaped) read up to EOF, but wait at most 1s for data still held
+ * by a process the child left behind.
+ */
+static void
+rp_err_read(struct rsync *s, int final)
+{
+	struct pollfd	 pfd;
+	char		 buf[4096];
+	ssize_t		 n, w, off;
+	size_t		 i;
+
+	while (s->rp_errfd != -1) {
+		n = read(s->rp_errfd, buf, sizeof(buf));
+		if (n == -1) {
+			if (errno == EINTR)
+				continue;
+			if (errno == EAGAIN && !final)
+				return;
+			if (errno == EAGAIN) {
+				pfd.fd = s->rp_errfd;
+				pfd.events = POLLIN;
+				if (poll(&pfd, 1, 1000) > 0)
+					continue;
+			}
+			rp_err_close(s);
+			return;
+		}
+		if (n == 0) {
+			rp_err_close(s);
+			return;
+		}
+		for (off = 0; off < n; off += w) {
+			w = write(STDERR_FILENO, buf + off, n - off);
+			if (w == -1) {
+				if (errno == EINTR) {
+					w = 0;
+					continue;
+				}
+				break;
+			}
+		}
+		for (i = 0; i < (size_t)n; i++) {
+			if (buf[i] == '\n') {
+				rp_err_line(s);
+				continue;
+			}
+			s->rp_line[s->rp_len++] = buf[i];
+			if (s->rp_len == sizeof(s->rp_line) - 1)
+				rp_err_line(s);
+		}
+	}
+}
+
+/* rsync_end, right after rsync_status() judged the wait status. */
+static void
+rp_end(const struct rsync *s, int st, int ok)
+{
+	char	 how[32] = "";
+
+	if (WIFEXITED(st))
+		snprintf(how, sizeof(how), " exit=%d", WEXITSTATUS(st));
+	else if (WIFSIGNALED(st))
+		snprintf(how, sizeof(how), " signal=%d", WTERMSIG(st));
+	rp_log(s, "rsync_end", " result=%s%s%s dur_us=%llu",
+	    ok ? "ok" : "fail", how, s->term_sent ? " aborted=1" : "",
+	    (unsigned long long)rp_since_us(s->rp_started));
+}
+
+/*
+ * errfd: set to the read end of a pipe that is the stderr of the
+ * child (RP measurement), -1 if the pipe could not be made and the
+ * child writes to our stderr as before.
+ */
 static pid_t
 exec_rsync(const char *prog, const char *bind_addr, char *uri, char *dst,
-    char *compdst)
+    char *compdst, int *errfd)
 {
 	pid_t pid;
 	char *args[32];
 	char *reldst;
-	int i;
+	int i, ep[2];
+
+	if (pipe2(ep, O_CLOEXEC) == -1)
+		ep[0] = ep[1] = -1;
 
 	if ((pid = fork()) == -1)
 		err(1, "fork");
 
 	if (pid == 0) {
+		/* the pipe ends are O_CLOEXEC, the dup2 copy is not */
+		if (ep[1] != -1)
+			(void)dup2(ep[1], STDERR_FILENO);
 		if (pledge("stdio exec", NULL) == -1)
 			err(1, "pledge");
 		i = 0;
@@ -189,6 +329,16 @@ exec_rsync(const char *prog, const char *bind_addr, char *uri, char *dst,
 		err(1, "%s: execvp", prog);
 	}
 
+	*errfd = -1;
+	if (ep[1] != -1) {
+		close(ep[1]);
+		if (fcntl(ep[0], F_SETFL, O_NONBLOCK) == -1)
+			/* cannot read without blocking, drop it at once */
+			close(ep[0]);
+		else
+			*errfd = ep[0];
+	}
+
 	return pid;
 }
 
@@ -204,14 +354,23 @@ rsync_new(unsigned int id, char *uri, char *dst, char *compdst)
 	s->uri = uri;
 	s->dst = dst;
 	s->compdst = compdst;
+	s->rp_errfd = -1;
 
 	TAILQ_INSERT_TAIL(&states, s, entry);
+
+	/* RP measurement: the PP is the rsync base URI of the uri */
+	(void)rsync_base_uri(uri, &s->rp_pp);
+	s->rp_queued = getmonotime_ns();
+	rp_log(s, "rsync_queue", " compare=%d", compdst != NULL);
 }
 
 static void
 rsync_free(struct rsync *s)
 {
 	TAILQ_REMOVE(&states, s, entry);
+	if (s->rp_errfd != -1)
+		close(s->rp_errfd);
+	free(s->rp_pp);
 	free(s->uri);
 	free(s->dst);
 	free(s->compdst);
@@ -253,7 +412,9 @@ void
 proc_rsync(char *prog, char *bind_addr, int fd)
 {
 	int			 nprocs = 0, npending = 0, rc = 0;
-	struct pollfd		 pfd;
+	struct pollfd		 pfds[1 + MAX_RSYNC_REQUESTS];
+	struct rsync		*pfs[1 + MAX_RSYNC_REQUESTS];
+	nfds_t			 npfd, i;
 	struct msgbuf		*msgq;
 	struct ibuf		*b;
 	sigset_t		 mask, oldmask;
@@ -265,7 +426,7 @@ proc_rsync(char *prog, char *bind_addr, int fd)
 	if ((msgq = msgbuf_new_reader(sizeof(size_t), io_parse_hdr, NULL)) ==
 	    NULL)
 		err(1, NULL);
-	pfd.fd = fd;
+	pfds[0].fd = fd;
 
 	/*
 	 * Unveil the command we want to run.
@@ -321,16 +482,22 @@ proc_rsync(char *prog, char *bind_addr, int fd)
 		pid_t pid;
 		int st;
 
-		pfd.events = 0;
-		pfd.events |= POLLIN;
+		pfds[0].events = 0;
+		pfds[0].events |= POLLIN;
 		if (msgbuf_queuelen(msgq) > 0)
-			pfd.events |= POLLOUT;
+			pfds[0].events |= POLLOUT;
 
 		if (npending > 0 && nprocs < MAX_RSYNC_REQUESTS) {
 			TAILQ_FOREACH(s, &states, entry) {
 				if (s->pid == 0) {
 					s->pid = exec_rsync(prog, bind_addr,
-					    s->uri, s->dst, s->compdst);
+					    s->uri, s->dst, s->compdst,
+					    &s->rp_errfd);
+					s->rp_started = getmonotime_ns();
+					rp_log(s, "rsync_start", " wait_us=%llu",
+					    (unsigned long long)
+					    (s->rp_started - s->rp_queued) /
+					    1000);
 					if (++nprocs >= MAX_RSYNC_REQUESTS)
 						break;
 					if (--npending == 0)
@@ -339,7 +506,19 @@ proc_rsync(char *prog, char *bind_addr, int fd)
 			}
 		}
 
-		if (ppoll(&pfd, 1, NULL, &oldmask) == -1) {
+		/* RP measurement: stderr pipes of the running children */
+		npfd = 1;
+		TAILQ_FOREACH(s, &states, entry) {
+			if (s->rp_errfd == -1 ||
+			    npfd >= sizeof(pfds) / sizeof(pfds[0]))
+				continue;
+			pfds[npfd].fd = s->rp_errfd;
+			pfds[npfd].events = POLLIN;
+			pfds[npfd].revents = 0;
+			pfs[npfd++] = s;
+		}
+
+		if (ppoll(pfds, npfd, NULL, &oldmask) == -1) {
 			if (errno != EINTR)
 				err(1, "ppoll");
 
@@ -359,7 +538,12 @@ proc_rsync(char *prog, char *bind_addr, int fd)
 				if (s == NULL)
 					errx(1, "waitpid: %d unexpected", pid);
 
+				/* RP measurement: rest of stderr first */
+				rp_err_read(s, 1);
+
 				ok = rsync_status(s, st, &rc);
+
+				rp_end(s, st, ok);
 
 				b = io_new_buffer();
 				io_simple_buffer(b, &s->id, sizeof(s->id));
@@ -375,7 +559,12 @@ proc_rsync(char *prog, char *bind_addr, int fd)
 			continue;
 		}
 
-		if (pfd.revents & POLLOUT) {
+		/* RP measurement: copy and log the children's stderr */
+		for (i = 1; i < npfd; i++)
+			if (pfds[i].revents & (POLLIN | POLLHUP | POLLERR))
+				rp_err_read(pfs[i], 0);
+
+		if (pfds[0].revents & POLLOUT) {
 			if (msgbuf_write(fd, msgq) == -1) {
 				if (errno == EPIPE)
 					errx(1, "write: connection closed");
@@ -385,10 +574,10 @@ proc_rsync(char *prog, char *bind_addr, int fd)
 		}
 
 		/* connection closed */
-		if (pfd.revents & POLLHUP)
+		if (pfds[0].revents & POLLHUP)
 			break;
 
-		if (!(pfd.revents & POLLIN))
+		if (!(pfds[0].revents & POLLIN))
 			continue;
 
 		switch (ibuf_read(fd, msgq)) {
@@ -420,8 +609,13 @@ proc_rsync(char *prog, char *bind_addr, int fd)
 					if (s->pid != 0) {
 						kill(s->pid, SIGTERM);
 						s->term_sent = 1;
-					} else
+					} else {
+						rp_log(s, "rsync_cancel",
+						    " wait_us=%llu",
+						    (unsigned long long)
+						    rp_since_us(s->rp_queued));
 						rsync_free(s);
+					}
 				}
 			}
 		}
