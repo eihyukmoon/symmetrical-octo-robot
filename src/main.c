@@ -676,8 +676,9 @@ queue_add_from_tal(struct tal *tal)
 /*
  * RP measurement: nca line for a CA cert whose repository is not
  * looked up (skiplist, not_shortlisted, defer) or that comes from the
- * non-functional CA history (retry), or that turned out non-functional
- * without history (first, logged at the end of the run). nca is NULL
+ * non-functional CA history (retry), that has a valid mft again
+ * (recovered), or that turned out non-functional without history
+ * (first, logged at the end of the run). nca is NULL
  * for skiplist and not_shortlisted, there is no backoff state then.
  */
 static void
@@ -813,6 +814,7 @@ entity_process(struct ibuf *b, struct validation_data *vd, struct stats *st)
 	struct aspa	*aspa;
 	struct spl	*spl;
 	struct repo	*rp = NULL;
+	struct nonfunc_ca *nca, ncaneedle;
 	char		*file;
 	time_t		 mtime;
 	unsigned int	 id;
@@ -891,6 +893,12 @@ entity_process(struct ibuf *b, struct validation_data *vd, struct stats *st)
 		if (mft->seqnum_gap)
 			repo_stat_inc(rp, talid, type, STYPE_SEQNUM_GAP);
 		queue_add_from_mft(mft);
+		/* RP measurement: a CA from the history has a valid mft */
+		ncaneedle.certid = mft->certid;
+		nca = RB_FIND(nca_tree, &vd->ncas, &ncaneedle);
+		if (nca != NULL && nca->rp_hist)
+			rp_nca(nca->carepo, nca->notify, nca->location,
+			    "recovered", nca);
 		nca_tree_remove_cert(&vd->ncas, mft->certid);
 		ccr_insert_mft(&vd->ccr.mfts, mft);
 		mft_free(mft);
