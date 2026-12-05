@@ -193,8 +193,6 @@ rrdp_publish_file(struct rrdp *s, struct publish_xml *pxml,
  * RP measurement: rrdp_* lines, all start with
  * rsync="<ppuri>" id=<rrdprepo id> notify="<notification URI>".
  */
-#define RPLOG_URI_MAX	512
-
 static void __attribute__((format(printf, 3, 4)))
 rp_log(const struct rrdp *s, const char *event, const char *fmt, ...)
 {

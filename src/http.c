@@ -559,8 +559,7 @@ http_parse_uri(char *uri, char **ohost, char **oport, char **opath)
 /* RP measurement: gai_strerror() of the last failed http_resolv() */
 static const char *rp_dns_err;
 
-/* RP measurement: rplog_str() buffer sizes for URIs and error texts */
-#define RPLOG_URI_MAX	512
+/* RP measurement: rplog_str() buffer size for error texts */
 #define RPLOG_ERR_MAX	1024
 
 /*

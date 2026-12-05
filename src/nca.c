@@ -71,6 +71,7 @@ nca_tree_insert_cert(struct nca_tree *tree, const struct cert *cert,
 	nca->defer = 0;
 
 	if (nca_hist != NULL) {
+		nca->rp_hist = 1;
 		nca->since = nca_hist->since;
 		nca->last_attempt = nca_hist->last_attempt;
 		nca->attempts = nca_hist->attempts;

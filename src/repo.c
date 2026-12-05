@@ -345,8 +345,6 @@ repo_state_string(const struct repo *rp)
  * created the rrdprepo/rsyncrepo/tarepo (new) or joined an existing
  * one that was loading, done or failed; only new causes a fetch.
  */
-#define RPLOG_URI_MAX	512
-
 /* PP name: rsync base URI, for a TA the one stored in the tarepo. */
 static const char *
 rp_pp(const struct repo *rp)
@@ -403,10 +401,13 @@ rp_repo_try(struct repo *rp, const char *pp, const char *stage,
 	    rplog_str(pbuf, sizeof(pbuf), pp), rp->id, stage, extra);
 }
 
-/* repo_end; zero forces dur_us=0 (joined a channel that had ended). */
+/*
+ * repo_end; zero forces dur_us=0 (joined a channel that had ended).
+ * file_failed: the channel failed although the finish call said ok.
+ */
 static void
-rp_repo_end(const struct repo *rp, const char *pp, const char *stage,
-    int ok, int zero)
+rp_repo_end_ff(const struct repo *rp, const char *pp, const char *stage,
+    int ok, int zero, int file_failed)
 {
 	char		 pbuf[RPLOG_URI_MAX];
 	uint64_t	 dur = 0;
@@ -414,9 +415,17 @@ rp_repo_end(const struct repo *rp, const char *pp, const char *stage,
 	if (!zero)
 		dur = (getmonotime_ns() - rp->rp_stage_start) / 1000;
 	rplog("parent", "repo_end",
-	    "rsync=\"%s\" repo_id=%u stage=%s result=%s dur_us=%llu",
+	    "rsync=\"%s\" repo_id=%u stage=%s result=%s dur_us=%llu%s",
 	    rplog_str(pbuf, sizeof(pbuf), pp), rp->id, stage,
-	    ok ? "ok" : "fail", (unsigned long long)dur);
+	    ok ? "ok" : "fail", (unsigned long long)dur,
+	    file_failed ? " file_failed=1" : "");
+}
+
+static void
+rp_repo_end(const struct repo *rp, const char *pp, const char *stage,
+    int ok, int zero)
+{
+	rp_repo_end_ff(rp, pp, stage, ok, zero, 0);
 }
 
 /*
@@ -446,13 +455,22 @@ repo_done(const void *vp, int ok)
 	struct timespec flush_time;
 	const struct rsyncrepo *oldrs;
 	const char *chan;
+	int done;
 
 	SLIST_FOREACH(rp, &repos, entry) {
 		if (vp != rp->ta && vp != rp->rsync && vp != rp->rrdp)
 			continue;
 
-		/* RP measurement: end of the stage, one line per PP */
-		rp_repo_end(rp, rp_pp(rp), rp_stage(rp), ok, 0);
+		/*
+		 * RP measurement: end of the stage, one line per PP.
+		 * The result is the state of the channel: rrdp_finish()
+		 * passes ok=1 but sets REPO_FAILED when a file could not
+		 * be written (file_failed); then nothing below falls
+		 * back to rsync and the PP is served from the cache.
+		 */
+		done = repo_state(rp) == REPO_DONE;
+		rp_repo_end_ff(rp, rp_pp(rp), rp_stage(rp), done, 0,
+		    done != (ok != 0));
 
 		/* for rrdp try to fall back to rsync */
 		if (vp == rp->rrdp && !ok && !nofetch) {
@@ -467,7 +485,7 @@ repo_done(const void *vp, int ok)
 			if (repo_state(rp) == REPO_LOADING)
 				continue;
 			rp_repo_settled(rp, oldrs != NULL);
-		} else if (!ok)
+		} else if (!done)
 			rp_repo_try(rp, rp_pp(rp), "cache", "%s", "");
 
 		entityq_flush(&rp->queue, rp);
@@ -1493,13 +1511,14 @@ repo_lookup(int talid, const char *uri, const char *notify)
 		rp->rrdp = rrdp_get(notify, rp->repouri);
 		/* rrdp_get() returns NULL only for a failed rrdprepo */
 		rrdp = rp->rrdp != NULL ? rp->rrdp : oldrr;
-		if (rrdp != NULL)
+		if (rrdp != NULL) {
 			rp_repo_try(rp, rp->repouri, "rrdp",
 			    " notify=\"%s\" rrdp_id=%u channel=%s",
 			    rplog_str(nbuf, sizeof(nbuf), notify), rrdp->id,
 			    chan);
-		if (rp->rrdp == NULL)
-			rp_repo_end(rp, rp->repouri, "rrdp", 0, 1);
+			if (rp->rrdp == NULL)
+				rp_repo_end(rp, rp->repouri, "rrdp", 0, 1);
+		}
 	}
 	if (rp->rrdp == NULL) {
 		oldrs = rsync_lookup(rp->repouri);

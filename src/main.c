@@ -209,8 +209,12 @@ rplog(const char *proc, const char *event, const char *fmt, ...)
 	}
 
 	buf[len++] = '\n';
-	if (write(STDERR_FILENO, buf, len) == -1)
-		;	/* best effort, nothing to do */
+	/*
+	 * best effort, nothing to do on error; (void) would not silence
+	 * glibc's warn_unused_result, an empty statement trips -Wempty-body
+	 */
+	if (write(STDERR_FILENO, buf, len) == -1) {
+	}
  out:
 	errno = saved_errno;
 }
@@ -670,6 +674,47 @@ queue_add_from_tal(struct tal *tal)
 }
 
 /*
+ * RP measurement: nca line for a CA cert whose repository is not
+ * looked up (skiplist, not_shortlisted, defer) or that comes from the
+ * non-functional CA history (retry), or that turned out non-functional
+ * without history (first, logged at the end of the run). nca is NULL
+ * for skiplist and not_shortlisted, there is no backoff state then.
+ */
+static void
+rp_nca(const char *carepo, const char *notify, const char *path,
+    const char *action, const struct nonfunc_ca *nca)
+{
+	char		 pbuf[RPLOG_URI_MAX], nbuf[RPLOG_URI_MAX];
+	char		 cbuf[RPLOG_URI_MAX], extra[128];
+	char		 sbuf[32], lbuf[32];
+	char		*pp = NULL;
+	struct tm	 tm;
+
+	(void)rsync_base_uri(carepo, &pp);
+	extra[0] = '\0';
+	if (nca != NULL) {
+		if (gmtime_r(&nca->since, &tm) == NULL ||
+		    strftime(sbuf, sizeof(sbuf), "%Y-%m-%dT%H:%M:%SZ",
+		    &tm) == 0)
+			strlcpy(sbuf, "", sizeof(sbuf));
+		if (gmtime_r(&nca->last_attempt, &tm) == NULL ||
+		    strftime(lbuf, sizeof(lbuf), "%Y-%m-%dT%H:%M:%SZ",
+		    &tm) == 0)
+			strlcpy(lbuf, "", sizeof(lbuf));
+		snprintf(extra, sizeof(extra),
+		    " since=%s attempts=%u last_attempt=%s%s", sbuf,
+		    nca->attempts, lbuf,
+		    retry_all_ncas && nca->rp_hist ? " forced=1" : "");
+	}
+	rplog("parent", "nca",
+	    "rsync=\"%s\" notify=\"%s\" ca=\"%s\" action=%s%s",
+	    rplog_str(pbuf, sizeof(pbuf), pp),
+	    rplog_str(nbuf, sizeof(nbuf), notify),
+	    rplog_str(cbuf, sizeof(cbuf), path), action, extra);
+	free(pp);
+}
+
+/*
  * Add a manifest (MFT) found in an X509 certificate, RFC 6487.
  */
 static void
@@ -679,6 +724,7 @@ queue_add_from_cert(const struct cert *cert, struct nca_tree *ncas)
 	char			*nfile, *npath, *host;
 	const char		*uri, *repouri, *file;
 	size_t			 hostsz, repourisz;
+	int			 skip;
 
 	if (strncmp(cert->repo, RSYNC_PROTO, RSYNC_PROTO_LEN) != 0)
 		errx(1, "unexpected protocol");
@@ -687,16 +733,34 @@ queue_add_from_cert(const struct cert *cert, struct nca_tree *ncas)
 
 	if (strlist_find(&skiplist, host, hostsz)) {
 		warnx("skipping %s (listed in skiplist)", cert->repo);
+		rp_nca(cert->repo, cert->notify, cert->path, "skiplist",
+		    NULL);
 		return;
 	}
 
 	if (shortlistmode && !strlist_find(&shortlist, host, hostsz)) {
 		if (verbose)
 			warnx("skipping %s (not shortlisted)", cert->repo);
+		rp_nca(cert->repo, cert->notify, cert->path,
+		    "not_shortlisted", NULL);
 		return;
 	}
 
-	if (nca_skip_sync(ncas, cert))
+	skip = nca_skip_sync(ncas, cert);
+	/*
+	 * RP measurement: only CAs with history are logged here, a CA
+	 * without history is every working CA too (first is logged at
+	 * the end of the run if it turned out non-functional).
+	 */
+	if (cert->purpose != CERT_PURPOSE_TA) {
+		struct nonfunc_ca *nca, needle = { .certid = cert->certid };
+
+		nca = RB_FIND(nca_tree, ncas, &needle);
+		if (nca != NULL && nca->rp_hist)
+			rp_nca(cert->repo, cert->notify, cert->path,
+			    skip ? "defer" : "retry", nca);
+	}
+	if (skip)
 		return;
 
 	repo = repo_lookup(cert->talid, cert->repo,
@@ -1687,8 +1751,13 @@ main(int argc, char *argv[])
 	if (filemode)
 		return rc;
 
-	RB_FOREACH(nca, nca_tree, &vd.ncas)
+	RB_FOREACH(nca, nca_tree, &vd.ncas) {
 		repo_stat_add_nca(nca);
+		/* RP measurement: non-functional for the first time */
+		if (!nca->rp_hist)
+			rp_nca(nca->carepo, nca->notify, nca->location,
+			    "first", nca);
+	}
 
 	logx("all files parsed: generating output");
 
