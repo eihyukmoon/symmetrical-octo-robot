@@ -1,4 +1,4 @@
-/*	$OpenBSD: cert.c,v 1.232 2026/04/07 10:59:19 tb Exp $ */
+/*	$OpenBSD: cert.c,v 1.244 2026/07/13 10:53:12 tb Exp $ */
 /*
  * Copyright (c) 2022,2025 Theo Buehler <tb@openbsd.org>
  * Copyright (c) 2021 Job Snijders <job@openbsd.org>
@@ -34,6 +34,68 @@ int certid = TALSZ_MAX;
 
 static pthread_rwlock_t	cert_lk = PTHREAD_RWLOCK_INITIALIZER;
 
+/* Helper to sort a STACK_OF(X509_EXTENSION) by OID. */
+static int
+cert_extension_oid_cmp(const X509_EXTENSION *const *a,
+    const X509_EXTENSION *const *b)
+{
+	/* XXX - cast away const for OpenSSL 3 and LibreSSL */
+	const ASN1_OBJECT *ao = X509_EXTENSION_get_object((X509_EXTENSION *)*a);
+	const ASN1_OBJECT *bo = X509_EXTENSION_get_object((X509_EXTENSION *)*b);
+
+	return OBJ_cmp(ao, bo);
+}
+
+/*
+ * Per RFC 5280, Section 4.2, a certificate MUST NOT include more than
+ * one instance of a particular extension.
+ * Returns 1 if certificate conforms to this and 0 otherwise.
+ */
+static int
+cert_extension_oids_are_unique(const char *fn, const struct cert *cert)
+{
+	const X509 *x509 = cert->x509;
+	const STACK_OF(X509_EXTENSION) *cexts = NULL;
+	STACK_OF(X509_EXTENSION) *exts = NULL;
+	const X509_EXTENSION *prev, *curr;
+	const ASN1_OBJECT *obj;
+	int i, nid, rc = 0;
+
+	if (X509_get_ext_count(x509) <= 1)
+		goto done;
+
+	if ((cexts = X509_get0_extensions(x509)) == NULL)
+		goto out;
+
+	if ((exts = sk_X509_EXTENSION_dup(cexts)) == NULL)
+		goto out;
+
+	(void)sk_X509_EXTENSION_set_cmp_func(exts, cert_extension_oid_cmp);
+	sk_X509_EXTENSION_sort(exts);
+
+	prev = sk_X509_EXTENSION_value(exts, 0);
+	for (i = 1; i < sk_X509_EXTENSION_num(exts); i++) {
+		curr = sk_X509_EXTENSION_value(exts, i);
+		if (cert_extension_oid_cmp(&prev, &curr) == 0) {
+			/* XXX - cast away const for OpenSSL 3 and LibreSSL */
+			obj = X509_EXTENSION_get_object((X509_EXTENSION *)curr);
+			nid = OBJ_obj2nid(obj);
+			warnx("%s: RFC 5280 section 4.2: duplicate extension: "
+			   "%s", fn, nid2str(nid));
+			goto out;
+		}
+		prev = curr;
+	}
+
+ done:
+	rc = 1;
+
+ out:
+	sk_X509_EXTENSION_free(exts);
+
+	return rc;
+}
+
 /*
  * Check the cert's purpose: the cA bit in basic constraints distinguishes
  * between TA/CA and EE/BGPsec router and the key usage bits must match.
@@ -60,6 +122,9 @@ cert_check_purpose(const char *fn, struct cert *cert)
 		warnx("%s: could not cache X509v3 extensions", fn);
 		goto out;
 	}
+
+	if (!cert_extension_oids_are_unique(fn, cert))
+		goto out;
 
 	ext_flags = X509_get_extension_flags(x);
 
@@ -778,7 +843,7 @@ cert_ca_sia(const char *fn, struct cert *cert, const X509_EXTENSION *ext)
 			if (strncasecmp(notify, HTTPS_PROTO,
 			    HTTPS_PROTO_LEN) != 0) {
 				warnx("%s: non-https uri in rpkiNotify: %s",
-				    fn, cert->notify);
+				    fn, notify);
 				free(notify);
 				goto out;
 			}
@@ -813,8 +878,7 @@ cert_ca_sia(const char *fn, struct cert *cert, const X509_EXTENSION *ext)
 	}
 	mftfilename++;
 	if (!valid_filename(mftfilename, strlen(mftfilename))) {
-		warnx("%s: SIA: rpkiManifest filename contains invalid "
-		    "characters", fn);
+		warnx("%s: SIA: rpkiManifest invalid filename", fn);
 		goto out;
 	}
 
@@ -919,8 +983,8 @@ cert_ee_sia(const char *fn, struct cert *cert, const X509_EXTENSION *ext)
 		plen = strlen(p);
 
 		if (fnlen < plen || strcmp(p, fn + fnlen - plen) != 0) {
-			warnx("%s: mismatch between pathname and SIA (%s)",
-			    fn, cert->signedobj);
+			warnx("%s: RFC 9981 section 4: mismatch between "
+			    "pathname and SIA (%s)", fn, cert->signedobj);
 			goto out;
 		}
 	}
@@ -1024,220 +1088,15 @@ cert_policies(const char *fn, struct cert *cert, const X509_EXTENSION *ext)
 }
 
 /*
- * Append an IP address structure to our list of results, ensuring there is
- * at most one inheritance marker per AFI and no overlapping ranges.
- */
-static int
-append_ip(const char *fn, struct cert_ip *ips, size_t *num_ips,
-    const struct cert_ip *ip)
-{
-	if (!ip_addr_check_overlap(ip, fn, ips, *num_ips, 0))
-		return 0;
-	ips[(*num_ips)++] = *ip;
-	return 1;
-}
-
-/*
- * Construct a RFC 3779 2.2.3.8 range from its bit string.
- * Returns zero on failure, non-zero on success.
- */
-int
-sbgp_addr(const char *fn, struct cert_ip *ips, size_t *num_ips, enum afi afi,
-    const ASN1_BIT_STRING *bs)
-{
-	struct cert_ip	ip;
-
-	memset(&ip, 0, sizeof(struct cert_ip));
-
-	ip.afi = afi;
-	ip.type = CERT_IP_ADDR;
-
-	if (!ip_addr_parse(bs, afi, fn, &ip.ip)) {
-		warnx("%s: RFC 3779 section 2.2.3.8: IPAddress: "
-		    "invalid IP address", fn);
-		return 0;
-	}
-
-	if (!ip_cert_compose_ranges(&ip)) {
-		warnx("%s: RFC 3779 section 2.2.3.8: IPAddress: "
-		    "IP address range reversed", fn);
-		return 0;
-	}
-
-	return append_ip(fn, ips, num_ips, &ip);
-}
-
-/*
- * Parse RFC 3779 2.2.3.9 range of addresses.
- * Returns zero on failure, non-zero on success.
- */
-int
-sbgp_addr_range(const char *fn, struct cert_ip *ips, size_t *num_ips,
-    enum afi afi, const IPAddressRange *range)
-{
-	struct cert_ip	ip;
-
-	memset(&ip, 0, sizeof(struct cert_ip));
-
-	ip.afi = afi;
-	ip.type = CERT_IP_RANGE;
-
-	if (!ip_addr_parse(range->min, afi, fn, &ip.range.min)) {
-		warnx("%s: RFC 3779 section 2.2.3.9: IPAddressRange: "
-		    "invalid IP address", fn);
-		return 0;
-	}
-
-	if (!ip_addr_parse(range->max, afi, fn, &ip.range.max)) {
-		warnx("%s: RFC 3779 section 2.2.3.9: IPAddressRange: "
-		    "invalid IP address", fn);
-		return 0;
-	}
-
-	if (!ip_cert_compose_ranges(&ip)) {
-		warnx("%s: RFC 3779 section 2.2.3.9: IPAddressRange: "
-		    "IP address range reversed", fn);
-		return 0;
-	}
-
-	return append_ip(fn, ips, num_ips, &ip);
-}
-
-static int
-sbgp_addr_inherit(const char *fn, struct cert_ip *ips, size_t *num_ips,
-    enum afi afi)
-{
-	struct cert_ip	ip;
-
-	memset(&ip, 0, sizeof(struct cert_ip));
-
-	ip.afi = afi;
-	ip.type = CERT_IP_INHERIT;
-
-	return append_ip(fn, ips, num_ips, &ip);
-}
-
-int
-sbgp_parse_ipaddrblocks(const char *fn, const IPAddrBlocks *addrs,
-    struct cert_ip **out_ips, size_t *out_num_ips)
-{
-	const IPAddressFamily	*af;
-	const IPAddressOrRanges	*aors;
-	const IPAddressOrRange	*aor;
-	enum afi		 afi;
-	struct cert_ip		*ips = NULL;
-	size_t			 num_ips = 0, num;
-	int			 ipv4_seen = 0, ipv6_seen = 0;
-	int			 i, j, addrsz;
-
-	assert(*out_ips == NULL && *out_num_ips == 0);
-
-	addrsz = sk_IPAddressFamily_num(addrs);
-	if (addrsz != 1 && addrsz != 2) {
-		warnx("%s: RFC 6487 section 4.8.10: unexpected number of "
-		    "ipAddrBlocks (got %d, expected 1 or 2)", fn, addrsz);
-		goto out;
-	}
-
-	for (i = 0; i < addrsz; i++) {
-		af = sk_IPAddressFamily_value(addrs, i);
-
-		switch (af->ipAddressChoice->type) {
-		case IPAddressChoice_inherit:
-			aors = NULL;
-			num = num_ips + 1;
-			break;
-		case IPAddressChoice_addressesOrRanges:
-			aors = af->ipAddressChoice->u.addressesOrRanges;
-			num = num_ips + sk_IPAddressOrRange_num(aors);
-			break;
-		default:
-			warnx("%s: RFC 3779: IPAddressChoice: unknown type %d",
-			    fn, af->ipAddressChoice->type);
-			goto out;
-		}
-		if (num == num_ips) {
-			warnx("%s: RFC 6487 section 4.8.10: "
-			    "empty ipAddressesOrRanges", fn);
-			goto out;
-		}
-
-		if (num >= MAX_IP_SIZE)
-			goto out;
-		ips = recallocarray(ips, num_ips, num, sizeof(struct cert_ip));
-		if (ips == NULL)
-			err(1, NULL);
-
-		if (!ip_addr_afi_parse(fn, af->addressFamily, &afi)) {
-			warnx("%s: RFC 3779: invalid AFI", fn);
-			goto out;
-		}
-
-		switch (afi) {
-		case AFI_IPV4:
-			if (ipv4_seen++ > 0) {
-				warnx("%s: RFC 6487 section 4.8.10: "
-				    "IPv4 appears twice", fn);
-				goto out;
-			}
-			break;
-		case AFI_IPV6:
-			if (ipv6_seen++ > 0) {
-				warnx("%s: RFC 6487 section 4.8.10: "
-				    "IPv6 appears twice", fn);
-				goto out;
-			}
-			break;
-		}
-
-		if (aors == NULL) {
-			if (!sbgp_addr_inherit(fn, ips, &num_ips, afi))
-				goto out;
-			continue;
-		}
-
-		for (j = 0; j < sk_IPAddressOrRange_num(aors); j++) {
-			aor = sk_IPAddressOrRange_value(aors, j);
-			switch (aor->type) {
-			case IPAddressOrRange_addressPrefix:
-				if (!sbgp_addr(fn, ips, &num_ips, afi,
-				    aor->u.addressPrefix))
-					goto out;
-				break;
-			case IPAddressOrRange_addressRange:
-				if (!sbgp_addr_range(fn, ips, &num_ips, afi,
-				    aor->u.addressRange))
-					goto out;
-				break;
-			default:
-				warnx("%s: RFC 3779: IPAddressOrRange: "
-				    "unknown type %d", fn, aor->type);
-				goto out;
-			}
-		}
-	}
-
-	*out_ips = ips;
-	*out_num_ips = num_ips;
-
-	return 1;
-
- out:
-	free(ips);
-
-	return 0;
-}
-
-/*
  * Parse an IP Resources X.509v3 extension, RFC 6487 4.8.10, with
  * syntax documented in RFC 3779 starting in section 2.2.
  * Returns zero on failure, non-zero on success.
  */
 static int
-sbgp_ipaddrblocks(const char *fn, struct cert *cert, const X509_EXTENSION *ext)
+cert_ipaddrblocks(const char *fn, struct cert *cert, const X509_EXTENSION *ext)
 {
-	IPAddrBlocks	*addrs = NULL;
-	int		 rc = 0;
+	IPAddrBlocks *addrs = NULL;
+	int rc = 0;
 
 	if (!X509_EXTENSION_get_critical(ext)) {
 		warnx("%s: RFC 6487 section 4.8.10: ipAddrBlocks: "
@@ -1266,96 +1125,6 @@ sbgp_ipaddrblocks(const char *fn, struct cert *cert, const X509_EXTENSION *ext)
 	return rc;
 }
 
-/*
- * Append an AS identifier structure to our list of results.
- * Makes sure that the identifiers do not overlap or improperly inherit
- * as defined by RFC 3779 section 3.3.
- */
-static int
-append_as(const char *fn, struct cert_as *ases, size_t *num_ases,
-    const struct cert_as *as)
-{
-	if (!as_check_overlap(as, fn, ases, *num_ases, 0))
-		return 0;
-	ases[(*num_ases)++] = *as;
-	return 1;
-}
-
-/*
- * Parse a range of AS identifiers as in 3.2.3.8.
- * Returns zero on failure, non-zero on success.
- */
-int
-sbgp_as_range(const char *fn, struct cert_as *ases, size_t *num_ases,
-    const ASRange *range)
-{
-	struct cert_as		 as;
-
-	memset(&as, 0, sizeof(struct cert_as));
-	as.type = CERT_AS_RANGE;
-
-	if (!as_id_parse(range->min, &as.range.min)) {
-		warnx("%s: RFC 3779 section 3.2.3.8 (via RFC 1930): "
-		    "malformed AS identifier", fn);
-		return 0;
-	}
-
-	if (!as_id_parse(range->max, &as.range.max)) {
-		warnx("%s: RFC 3779 section 3.2.3.8 (via RFC 1930): "
-		    "malformed AS identifier", fn);
-		return 0;
-	}
-
-	if (as.range.max == as.range.min) {
-		warnx("%s: RFC 3379 section 3.2.3.8: ASRange: "
-		    "range is singular", fn);
-		return 0;
-	} else if (as.range.max < as.range.min) {
-		warnx("%s: RFC 3379 section 3.2.3.8: ASRange: "
-		    "range is out of order", fn);
-		return 0;
-	}
-
-	return append_as(fn, ases, num_ases, &as);
-}
-
-/*
- * Parse an entire 3.2.3.10 integer type.
- */
-int
-sbgp_as_id(const char *fn, struct cert_as *ases, size_t *num_ases,
-    const ASN1_INTEGER *i)
-{
-	struct cert_as	 as;
-
-	memset(&as, 0, sizeof(struct cert_as));
-	as.type = CERT_AS_ID;
-
-	if (!as_id_parse(i, &as.id)) {
-		warnx("%s: RFC 3779 section 3.2.3.10 (via RFC 1930): "
-		    "malformed AS identifier", fn);
-		return 0;
-	}
-	if (as.id == 0) {
-		warnx("%s: RFC 3779 section 3.2.3.10 (via RFC 1930): "
-		    "AS identifier zero is reserved", fn);
-		return 0;
-	}
-
-	return append_as(fn, ases, num_ases, &as);
-}
-
-static int
-sbgp_as_inherit(const char *fn, struct cert_as *ases, size_t *num_ases)
-{
-	struct cert_as as;
-
-	memset(&as, 0, sizeof(struct cert_as));
-	as.type = CERT_AS_INHERIT;
-
-	return append_as(fn, ases, num_ases, &as);
-}
-
 static int
 cert_as_inherit(const struct cert *cert)
 {
@@ -1374,99 +1143,13 @@ cert_has_one_as(const struct cert *cert)
 	return cert->ases[0].type == CERT_AS_ID;
 }
 
-int
-sbgp_parse_asids(const char *fn, const ASIdentifiers *asidentifiers,
-    struct cert_as **out_as, size_t *out_num_ases)
-{
-	const ASIdOrRanges	*aors = NULL;
-	struct cert_as		*as = NULL;
-	size_t			 num_ases = 0, num;
-	int			 i;
-
-	assert(*out_as == NULL && *out_num_ases == 0);
-
-	if (asidentifiers->rdi != NULL) {
-		warnx("%s: RFC 6487 section 4.8.11: autonomousSysIds: "
-		    "should not have RDI values", fn);
-		goto out;
-	}
-
-	if (asidentifiers->asnum == NULL) {
-		warnx("%s: RFC 6487 section 4.8.11: autonomousSysIds: "
-		    "no AS number resource set", fn);
-		goto out;
-	}
-
-	switch (asidentifiers->asnum->type) {
-	case ASIdentifierChoice_inherit:
-		num = 1;
-		break;
-	case ASIdentifierChoice_asIdsOrRanges:
-		aors = asidentifiers->asnum->u.asIdsOrRanges;
-		num = sk_ASIdOrRange_num(aors);
-		break;
-	default:
-		warnx("%s: RFC 3779 section 3.2.3.2: ASIdentifierChoice: "
-		    "unknown type %d", fn, asidentifiers->asnum->type);
-		goto out;
-	}
-
-	if (num == 0) {
-		warnx("%s: RFC 6487 section 4.8.11: empty asIdsOrRanges", fn);
-		goto out;
-	}
-	if (num >= MAX_AS_SIZE) {
-		warnx("%s: too many AS number entries: limit %d",
-		    fn, MAX_AS_SIZE);
-		goto out;
-	}
-	as = calloc(num, sizeof(struct cert_as));
-	if (as == NULL)
-		err(1, NULL);
-
-	if (aors == NULL) {
-		if (!sbgp_as_inherit(fn, as, &num_ases))
-			goto out;
-	}
-
-	for (i = 0; i < sk_ASIdOrRange_num(aors); i++) {
-		const ASIdOrRange *aor;
-
-		aor = sk_ASIdOrRange_value(aors, i);
-		switch (aor->type) {
-		case ASIdOrRange_id:
-			if (!sbgp_as_id(fn, as, &num_ases, aor->u.id))
-				goto out;
-			break;
-		case ASIdOrRange_range:
-			if (!sbgp_as_range(fn, as, &num_ases, aor->u.range))
-				goto out;
-			break;
-		default:
-			warnx("%s: RFC 3779 section 3.2.3.5: ASIdOrRange: "
-			    "unknown type %d", fn, aor->type);
-			goto out;
-		}
-	}
-
-	*out_as = as;
-	*out_num_ases = num_ases;
-
-	return 1;
-
- out:
-	free(as);
-
-	return 0;
-}
-
 /*
  * Parse an AS Resources X.509v3 extension, RFC 6487 4.8.11, with
  * syntax documented in RFC 3779 starting in section 3.2.
  * Returns zero on failure, non-zero on success.
  */
 static int
-sbgp_asids(const char *fn, struct cert *cert, const X509_EXTENSION *ext)
+cert_asids(const char *fn, struct cert *cert, const X509_EXTENSION *ext)
 {
 	ASIdentifiers		*asidentifiers = NULL;
 	int			 rc = 0;
@@ -1587,13 +1270,13 @@ cert_parse_extensions(const char *fn, struct cert *cert)
 		case NID_sbgp_ipAddrBlock:
 			if (ip++ > 0)
 				goto dup;
-			if (!sbgp_ipaddrblocks(fn, cert, ext))
+			if (!cert_ipaddrblocks(fn, cert, ext))
 				goto out;
 			break;
 		case NID_sbgp_autonomousSysNum:
 			if (as++ > 0)
 				goto dup;
-			if (!sbgp_asids(fn, cert, ext))
+			if (!cert_asids(fn, cert, ext))
 				goto out;
 			break;
 		default:
@@ -1715,18 +1398,16 @@ cert_parse_extensions(const char *fn, struct cert *cert)
 
 	if (sia == 0) {
 		/*
-		 * Allow one special snowflake to omit the SIA in EE certs
-		 * even though this extension is mandated by RFC 6487, 4.8.8.2.
-		 * RFC 9323, 2 clarifies: it is because RSCs are not distributed
-		 * through the RPKI repository system.
+		 * Allow missing SIA for BGPsec certs (RFC 8209, 3.1.3.3) and
+		 * in filemode for the EE cert of an RSC (RFC 9323, section 2).
+		 * Absence of the RSC SIA is enforced in rsc_cert_info().
 		 */
-		if (filemode && cert->purpose == CERT_PURPOSE_EE) {
-			if (rtype_from_file_extension(fn) != RTYPE_RSC) {
-				warnx("%s: RFC 6487, 4.8.8: cert without SIA",
-				    fn);
-				goto out;
-			}
-		} else if (cert->purpose != CERT_PURPOSE_BGPSEC_ROUTER) {
+		if (cert->purpose == CERT_PURPOSE_BGPSEC_ROUTER) {
+			;
+		} else if (filemode && cert->purpose == CERT_PURPOSE_EE &&
+		    rtype_from_file_extension(fn) == RTYPE_RSC) {
+			;
+		} else {
 			warnx("%s: RFC 6487, 4.8.8: cert without SIA", fn);
 			goto out;
 		}
@@ -2350,7 +2031,7 @@ auth_insert(const char *fn, struct auth_tree *auths, struct cert *cert,
 }
 
 static void
-insert_brk(struct brk_tree *tree, struct cert *cert, int asid)
+insert_brk(struct brk_tree *tree, struct cert *cert, uint32_t asid)
 {
 	struct brk	*b, *found;
 
@@ -2425,57 +2106,3 @@ brkcmp(struct brk *a, struct brk *b)
 }
 
 RB_GENERATE(brk_tree, brk, entry, brkcmp);
-
-/*
- * Add each CA cert into the non-functional CA tree.
- */
-void
-cert_insert_nca(struct nca_tree *tree, const struct cert *cert, struct repo *rp)
-{
-	struct nonfunc_ca *nca;
-
-	if ((nca = calloc(1, sizeof(*nca))) == NULL)
-		err(1, NULL);
-	if ((nca->location = strdup(cert->path)) == NULL)
-		err(1, NULL);
-	if ((nca->carepo = strdup(cert->repo)) == NULL)
-		err(1, NULL);
-	if ((nca->mfturi = strdup(cert->mft)) == NULL)
-		err(1, NULL);
-	if ((nca->ski = strdup(cert->ski)) == NULL)
-		err(1, NULL);
-	nca->certid = cert->certid;
-	nca->talid = cert->talid;
-
-	if (RB_INSERT(nca_tree, tree, nca) != NULL)
-		errx(1, "non-functional CA tree corrupted");
-	repo_stat_inc(rp, nca->talid, RTYPE_CER, STYPE_NONFUNC);
-}
-
-void
-cert_remove_nca(struct nca_tree *tree, int cid, struct repo *rp)
-{
-	struct nonfunc_ca *found, needle = { .certid = cid };
-
-	if ((found = RB_FIND(nca_tree, tree, &needle)) != NULL) {
-		RB_REMOVE(nca_tree, tree, found);
-		repo_stat_inc(rp, found->talid, RTYPE_CER, STYPE_FUNC);
-		free(found->location);
-		free(found->carepo);
-		free(found->mfturi);
-		free(found->ski);
-		free(found);
-	}
-}
-
-static inline int
-ncacmp(const struct nonfunc_ca *a, const struct nonfunc_ca *b)
-{
-	if (a->certid < b->certid)
-		return -1;
-	if (a->certid > b->certid)
-		return 1;
-	return 0;
-}
-
-RB_GENERATE(nca_tree, nonfunc_ca, entry, ncacmp);

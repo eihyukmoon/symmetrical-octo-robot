@@ -132,12 +132,12 @@ host_triplet = @host@
 @HAVE_ARC4RANDOM_FALSE@	arc4random_uniform.c
 @HAVE_ARC4RANDOM_FALSE@@HAVE_GETENTROPY_FALSE@@HOST_FREEBSD_TRUE@am__append_26 = getentropy_freebsd.c
 @HAVE_ARC4RANDOM_FALSE@@HAVE_GETENTROPY_FALSE@@HOST_LINUX_TRUE@am__append_27 = getentropy_linux.c \
-@HAVE_ARC4RANDOM_FALSE@@HAVE_GETENTROPY_FALSE@@HOST_LINUX_TRUE@	sha2.c
+@HAVE_ARC4RANDOM_FALSE@@HAVE_GETENTROPY_FALSE@@HOST_LINUX_TRUE@	sha256.c
 @HAVE_ARC4RANDOM_FALSE@@HAVE_GETENTROPY_FALSE@@HOST_NETBSD_TRUE@am__append_28 = getentropy_netbsd.c
 @HAVE_ARC4RANDOM_FALSE@@HAVE_GETENTROPY_FALSE@@HOST_DARWIN_TRUE@am__append_29 = getentropy_osx.c \
-@HAVE_ARC4RANDOM_FALSE@@HAVE_GETENTROPY_FALSE@@HOST_DARWIN_TRUE@	sha2.c
+@HAVE_ARC4RANDOM_FALSE@@HAVE_GETENTROPY_FALSE@@HOST_DARWIN_TRUE@	sha256.c
 @HAVE_ARC4RANDOM_FALSE@@HAVE_GETENTROPY_FALSE@@HOST_SOLARIS_TRUE@am__append_30 = getentropy_solaris.c \
-@HAVE_ARC4RANDOM_FALSE@@HAVE_GETENTROPY_FALSE@@HOST_SOLARIS_TRUE@	sha2.c
+@HAVE_ARC4RANDOM_FALSE@@HAVE_GETENTROPY_FALSE@@HOST_SOLARIS_TRUE@	sha256.c
 subdir = compat
 ACLOCAL_M4 = $(top_srcdir)/aclocal.m4
 am__aclocal_m4_deps = $(top_srcdir)/m4/libtool.m4 \
@@ -159,7 +159,7 @@ am__libcompat_la_SOURCES_DIST = socket.c reallocarray.c \
 	bsd-setresgid.c bsd-setresuid.c vis.c imsg.c imsg-buffer.c \
 	cms_lib.c x509_get0_uids.c x509_crl_get0_tbs_sigalg.c pledge.c \
 	unveil_landlock.c unveil.c arc4random.c arc4random_uniform.c \
-	getentropy_freebsd.c getentropy_linux.c sha2.c \
+	getentropy_freebsd.c getentropy_linux.c sha256.c \
 	getentropy_netbsd.c getentropy_osx.c getentropy_solaris.c
 @HAVE_REALLOCARRAY_FALSE@am__objects_1 = reallocarray.lo
 @HAVE_RECALLOCARRAY_FALSE@am__objects_2 = recallocarray.lo
@@ -189,12 +189,12 @@ am__libcompat_la_SOURCES_DIST = socket.c reallocarray.c \
 @HAVE_ARC4RANDOM_FALSE@	arc4random_uniform.lo
 @HAVE_ARC4RANDOM_FALSE@@HAVE_GETENTROPY_FALSE@@HOST_FREEBSD_TRUE@am__objects_25 = getentropy_freebsd.lo
 @HAVE_ARC4RANDOM_FALSE@@HAVE_GETENTROPY_FALSE@@HOST_LINUX_TRUE@am__objects_26 = getentropy_linux.lo \
-@HAVE_ARC4RANDOM_FALSE@@HAVE_GETENTROPY_FALSE@@HOST_LINUX_TRUE@	sha2.lo
+@HAVE_ARC4RANDOM_FALSE@@HAVE_GETENTROPY_FALSE@@HOST_LINUX_TRUE@	sha256.lo
 @HAVE_ARC4RANDOM_FALSE@@HAVE_GETENTROPY_FALSE@@HOST_NETBSD_TRUE@am__objects_27 = getentropy_netbsd.lo
 @HAVE_ARC4RANDOM_FALSE@@HAVE_GETENTROPY_FALSE@@HOST_DARWIN_TRUE@am__objects_28 = getentropy_osx.lo \
-@HAVE_ARC4RANDOM_FALSE@@HAVE_GETENTROPY_FALSE@@HOST_DARWIN_TRUE@	sha2.lo
+@HAVE_ARC4RANDOM_FALSE@@HAVE_GETENTROPY_FALSE@@HOST_DARWIN_TRUE@	sha256.lo
 @HAVE_ARC4RANDOM_FALSE@@HAVE_GETENTROPY_FALSE@@HOST_SOLARIS_TRUE@am__objects_29 = getentropy_solaris.lo \
-@HAVE_ARC4RANDOM_FALSE@@HAVE_GETENTROPY_FALSE@@HOST_SOLARIS_TRUE@	sha2.lo
+@HAVE_ARC4RANDOM_FALSE@@HAVE_GETENTROPY_FALSE@@HOST_SOLARIS_TRUE@	sha256.lo
 am_libcompat_la_OBJECTS = socket.lo $(am__objects_1) $(am__objects_2) \
 	$(am__objects_3) $(am__objects_4) $(am__objects_5) \
 	$(am__objects_6) $(am__objects_7) $(am__objects_8) \
@@ -248,7 +248,7 @@ am__depfiles_remade = ./$(DEPDIR)/arc4random.Plo \
 	./$(DEPDIR)/memrchr.Plo ./$(DEPDIR)/pipe2.Plo \
 	./$(DEPDIR)/pledge.Plo ./$(DEPDIR)/ppoll.Plo \
 	./$(DEPDIR)/reallocarray.Plo ./$(DEPDIR)/recallocarray.Plo \
-	./$(DEPDIR)/setproctitle.Plo ./$(DEPDIR)/sha2.Plo \
+	./$(DEPDIR)/setproctitle.Plo ./$(DEPDIR)/sha256.Plo \
 	./$(DEPDIR)/socket.Plo ./$(DEPDIR)/strlcat.Plo \
 	./$(DEPDIR)/strlcpy.Plo ./$(DEPDIR)/strtonum.Plo \
 	./$(DEPDIR)/unveil.Plo ./$(DEPDIR)/unveil_landlock.Plo \
@@ -534,7 +534,7 @@ distclean-compile:
 @AMDEP_TRUE@@am__include@ @am__quote@./$(DEPDIR)/reallocarray.Plo@am__quote@ # am--include-marker
 @AMDEP_TRUE@@am__include@ @am__quote@./$(DEPDIR)/recallocarray.Plo@am__quote@ # am--include-marker
 @AMDEP_TRUE@@am__include@ @am__quote@./$(DEPDIR)/setproctitle.Plo@am__quote@ # am--include-marker
-@AMDEP_TRUE@@am__include@ @am__quote@./$(DEPDIR)/sha2.Plo@am__quote@ # am--include-marker
+@AMDEP_TRUE@@am__include@ @am__quote@./$(DEPDIR)/sha256.Plo@am__quote@ # am--include-marker
 @AMDEP_TRUE@@am__include@ @am__quote@./$(DEPDIR)/socket.Plo@am__quote@ # am--include-marker
 @AMDEP_TRUE@@am__include@ @am__quote@./$(DEPDIR)/strlcat.Plo@am__quote@ # am--include-marker
 @AMDEP_TRUE@@am__include@ @am__quote@./$(DEPDIR)/strlcpy.Plo@am__quote@ # am--include-marker
@@ -734,7 +734,7 @@ distclean: distclean-am
 	-rm -f ./$(DEPDIR)/reallocarray.Plo
 	-rm -f ./$(DEPDIR)/recallocarray.Plo
 	-rm -f ./$(DEPDIR)/setproctitle.Plo
-	-rm -f ./$(DEPDIR)/sha2.Plo
+	-rm -f ./$(DEPDIR)/sha256.Plo
 	-rm -f ./$(DEPDIR)/socket.Plo
 	-rm -f ./$(DEPDIR)/strlcat.Plo
 	-rm -f ./$(DEPDIR)/strlcpy.Plo
@@ -811,7 +811,7 @@ maintainer-clean: maintainer-clean-am
 	-rm -f ./$(DEPDIR)/reallocarray.Plo
 	-rm -f ./$(DEPDIR)/recallocarray.Plo
 	-rm -f ./$(DEPDIR)/setproctitle.Plo
-	-rm -f ./$(DEPDIR)/sha2.Plo
+	-rm -f ./$(DEPDIR)/sha256.Plo
 	-rm -f ./$(DEPDIR)/socket.Plo
 	-rm -f ./$(DEPDIR)/strlcat.Plo
 	-rm -f ./$(DEPDIR)/strlcpy.Plo

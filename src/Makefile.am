@@ -34,6 +34,7 @@ rpki_client_LDADD += $(top_builddir)/compat/libcompat.la
 rpki_client_LDADD += $(top_builddir)/compat/libcompatnoopt.la
 
 rpki_client_SOURCES = as.c
+rpki_client_SOURCES += asn1_bit_string.c
 rpki_client_SOURCES += aspa.c
 rpki_client_SOURCES += ccr.c
 rpki_client_SOURCES += cert.c
@@ -49,6 +50,7 @@ rpki_client_SOURCES += json.c
 rpki_client_SOURCES += main.c
 rpki_client_SOURCES += mft.c
 rpki_client_SOURCES += mkdir.c
+rpki_client_SOURCES += nca.c
 rpki_client_SOURCES += ometric.c
 rpki_client_SOURCES += output-bgpd.c
 rpki_client_SOURCES += output-bird.c
