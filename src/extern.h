@@ -1082,6 +1082,7 @@ const char	*rplog_str(char *, size_t, const char *);
 #define RPLOG_URI_MAX	512
 int		 rp_prog_version(const char *, char *, size_t);
 const char	*repo_nofetch_reason(void);
+void		 rp_repo_stats(int);
 extern int	 rp_nca_hist_present;
 extern unsigned int rp_nca_hist_entries;
 

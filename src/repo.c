@@ -1961,6 +1961,81 @@ repo_stats_collect(void (*cb)(const struct repo *, const struct repostats *,
 }
 
 /*
+ * RP measurement: repo_stats, one line per repository and TAL with the
+ * values repo_tal_stats_collect() and repo_stats_collect() sum up for
+ * the summary. The repostats values belong to the repository, a
+ * repository used by more than one TAL repeats them on each line
+ * (sum them once per repo_id). A repository without TAL stats gets one
+ * line with tal="" so that its repostats are not lost.
+ */
+struct rp_stats_arg {
+	int	 talid;
+};
+
+static void
+rp_stats_line(const struct repo *rp, const struct repotalstats *t,
+    const char *tal)
+{
+	const struct repostats *r = &rp->repostats;
+	char	 pbuf[RPLOG_URI_MAX], nbuf[RPLOG_URI_MAX], tbuf[64];
+
+	rplog("parent", "repo_stats", "rsync=\"%s\" notify=\"%s\" "
+	    "tal=\"%s\" repo_id=%u certs=%u certs_invalid=%u "
+	    "certs_nonfunc=%u certs_deferred=%u mfts=%u mfts_fail=%u "
+	    "mfts_gap=%u roas=%u roas_fail=%u roas_invalid=%u aspas=%u "
+	    "aspas_fail=%u aspas_invalid=%u brks=%u crls=%u taks=%u vaps=%u "
+	    "vaps_uniqs=%u vaps_pas=%u vaps_overflowed=%u vrps=%u "
+	    "vrps_uniqs=%u spls=%u spls_fail=%u spls_invalid=%u vsps=%u "
+	    "vsps_uniqs=%u new_files=%u del_files=%u extra_files=%u "
+	    "del_extra_files=%u sync_us=%llu",
+	    rplog_str(pbuf, sizeof(pbuf), rp_pp(rp)),
+	    rplog_str(nbuf, sizeof(nbuf), rp->notifyuri),
+	    rplog_str(tbuf, sizeof(tbuf), tal), rp->id,
+	    t->certs, t->certs_fail, t->certs_nonfunc,
+	    t->certs_nonfunc_deferred, t->mfts, t->mfts_fail, t->mfts_gap,
+	    t->roas, t->roas_fail, t->roas_invalid, t->aspas, t->aspas_fail,
+	    t->aspas_invalid, t->brks, t->crls, t->taks, t->vaps,
+	    t->vaps_uniqs, t->vaps_pas, t->vaps_overflowed, t->vrps,
+	    t->vrps_uniqs, t->spls, t->spls_fail, t->spls_invalid, t->vsps,
+	    t->vsps_uniqs, r->new_files, r->del_files, r->extra_files,
+	    r->del_extra_files,
+	    (unsigned long long)r->sync_time.tv_sec * 1000000 +
+	    r->sync_time.tv_nsec / 1000);
+}
+
+static void
+rp_stats_tal(const struct repo *rp, const struct repotalstats *t, void *arg)
+{
+	const struct rp_stats_arg *a = arg;
+
+	rp_stats_line(rp, t, taldescs[a->talid]);
+}
+
+static void
+rp_stats_notal(const struct repo *rp, const struct repostats *r, void *arg)
+{
+	const struct repotalstats zero = { 0 };
+	int i;
+
+	(void)r;
+	(void)arg;
+	for (i = 0; i < TALSZ_MAX; i++)
+		if (rp->stats_used[i])
+			return;
+	rp_stats_line(rp, &zero, "");
+}
+
+void
+rp_repo_stats(int ntal)
+{
+	struct rp_stats_arg a;
+
+	for (a.talid = 0; a.talid < ntal; a.talid++)
+		repo_tal_stats_collect(rp_stats_tal, a.talid, &a);
+	repo_stats_collect(rp_stats_notal, NULL);
+}
+
+/*
  * Delayed delete of files from RRDP. Since RRDP has no security built-in
  * this code needs to check if this RRDP repository is actually allowed to
  * remove the file referenced by the URI.

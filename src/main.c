@@ -2078,6 +2078,7 @@ main(int argc, char *argv[])
 	if (outputfiles(&vd, &stats, rc))
 		rc = 1;
 
+	rp_repo_stats(talsz);
 	rp_run_end(&stats, &vd, rc);
 
 	printf("Processing time %lld seconds "
