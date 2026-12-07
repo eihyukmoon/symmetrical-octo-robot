@@ -278,24 +278,6 @@ rp_err_read(struct rsync *s, int final)
 	}
 }
 
-/*
- * RP measurement: rsync_version line at startup, the first line of
- * "<prog> --version". It is not about a repository, so it has no
- * rsync=/id=/uri= prefix. Nothing is written to stderr, also not when
- * the version cannot be found out.
- */
-static void
-rp_version(const char *prog)
-{
-	char	 out[512], pbuf[RPLOG_URI_MAX], vbuf[1024];
-	int	 rv;
-
-	rv = rp_prog_version(prog, out, sizeof(out));
-	rplog("rsync", "rsync_version", "prog=\"%s\" version=\"%s\" exit=%d",
-	    rplog_str(pbuf, sizeof(pbuf), prog),
-	    rplog_str(vbuf, sizeof(vbuf), out), rv);
-}
-
 /* rsync_end, right after rsync_status() judged the wait status. */
 static void
 rp_end(const struct rsync *s, int st, int ok)
@@ -509,9 +491,6 @@ proc_rsync(char *prog, char *bind_addr, int fd)
 
 	if (pledge("stdio proc exec", NULL) == -1)
 		err(1, "pledge");
-
-	/* RP measurement: version of the rsync program used */
-	rp_version(prog);
 
 	/* Initialise retriever for children exiting. */
 

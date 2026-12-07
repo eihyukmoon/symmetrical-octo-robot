@@ -298,7 +298,7 @@ rplog_str(char *buf, size_t bufsz, const char *s)
  * there is none). Returns the exit status, -1 if it could not be run.
  * Nothing is written to stderr. Needs the "proc exec" promises.
  */
-int
+static int
 rp_prog_version(const char *prog, char *out, size_t outsz)
 {
 	char	 buf[512];
@@ -359,6 +359,7 @@ static struct {
 	char		 rsync_version[256];
 	int		 ipv4_route, ipv6_route;
 	char		 resolvers[512];
+	char		 sudo_home[PATH_MAX];	/* home of SUDO_USER */
 } rp_env;
 
 /* 1 if the kernel has a route to addr (UDP connect(2), nothing sent). */
@@ -422,6 +423,21 @@ rp_resolvers(char *out, size_t outsz)
 	fclose(f);
 }
 
+/* Home directory of SUDO_USER (empty if not run with sudo). */
+static void
+rp_sudo_home(char *out, size_t outsz)
+{
+	const char	*user = getenv("SUDO_USER");
+	struct passwd	*pw;
+
+	out[0] = '\0';
+	if (user == NULL || *user == '\0')
+		return;
+	if ((pw = getpwnam(user)) != NULL && pw->pw_dir != NULL)
+		strlcpy(out, pw->pw_dir, outsz);
+	endpwent();
+}
+
 static void
 rp_run_env(const char *rsync_prog)
 {
@@ -433,11 +449,35 @@ rp_run_env(const char *rsync_prog)
 	rp_env.ipv4_route = rp_route(AF_INET, "8.8.8.8");
 	rp_env.ipv6_route = rp_route(AF_INET6, "2001:4860:4860::8888");
 	rp_resolvers(rp_env.resolvers, sizeof(rp_env.resolvers));
+	rp_sudo_home(rp_env.sudo_home, sizeof(rp_env.sudo_home));
+}
+
+/*
+ * Length of the home directory home (without trailing '/') if s starts
+ * with it as a whole path element, else 0.
+ */
+static size_t
+rp_home_match(const char *s, const char *home)
+{
+	size_t	 hl;
+
+	if (home == NULL)
+		return 0;
+	hl = strlen(home);
+	while (hl > 1 && home[hl - 1] == '/')
+		hl--;
+	if (hl <= 1)
+		return 0;
+	if (strncmp(s, home, hl) == 0 && (s[hl] == '/' || s[hl] == '\0'))
+		return hl;
+	return 0;
 }
 
 /*
  * Append s to out, the home directory part of paths replaced by ~:
  * where a path starts, at the start of s or after '=', ':' or ','.
+ * Both $HOME and the home of SUDO_USER are replaced, so that a run
+ * with sudo (HOME=/root) does not show the user's home either.
  */
 static void
 rp_tilde_cat(char *out, size_t outsz, const char *s)
@@ -445,20 +485,15 @@ rp_tilde_cat(char *out, size_t outsz, const char *s)
 	const char	*home = getenv("HOME"), *s0 = s;
 	size_t		 hl, ol;
 
-	hl = home != NULL ? strlen(home) : 0;
-	while (hl > 1 && home[hl - 1] == '/')
-		hl--;
-	if (hl <= 1) {
-		strlcat(out, s, outsz);
-		return;
-	}
 	while (*s != '\0') {
-		if ((s == s0 || strchr("=:,", s[-1]) != NULL) &&
-		    strncmp(s, home, hl) == 0 &&
-		    (s[hl] == '/' || s[hl] == '\0')) {
-			strlcat(out, "~", outsz);
-			s += hl;
-			continue;
+		if (s == s0 || strchr("=:,", s[-1]) != NULL) {
+			if ((hl = rp_home_match(s, home)) == 0)
+				hl = rp_home_match(s, rp_env.sudo_home);
+			if (hl != 0) {
+				strlcat(out, "~", outsz);
+				s += hl;
+				continue;
+			}
 		}
 		ol = strlen(out);
 		if (ol + 1 >= outsz)

@@ -66,8 +66,8 @@
 #include <vis.h>
 #include <zlib.h>
 
-#ifndef HAVE_PLEDGE
 #include <openssl/sha.h>
+#ifndef HAVE_PLEDGE
 #include <openssl/x509.h>
 #endif
 #include <tls.h>
