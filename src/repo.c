@@ -1804,6 +1804,63 @@ repostats_new_files_inc(struct repo *rp, const char *file)
 		rp->repostats.new_files++;
 }
 
+/* RP measurement: short name of an object type for the RPLOG lines. */
+static const char *
+rp_rtype_name(enum rtype type)
+{
+	switch (type) {
+	case RTYPE_TAL:
+		return "tal";
+	case RTYPE_MFT:
+		return "mft";
+	case RTYPE_ROA:
+		return "roa";
+	case RTYPE_CER:
+		return "cer";
+	case RTYPE_CRL:
+		return "crl";
+	case RTYPE_REPO:
+		return "repo";
+	case RTYPE_FILE:
+		return "file";
+	case RTYPE_RSC:
+		return "rsc";
+	case RTYPE_ASPA:
+		return "aspa";
+	case RTYPE_TAK:
+		return "tak";
+	case RTYPE_SPL:
+		return "spl";
+	case RTYPE_CCR:
+		return "ccr";
+	case RTYPE_GZ:
+		return "gz";
+	default:
+		return "invalid";
+	}
+}
+
+/*
+ * RP measurement: obj_invalid line, written next to the repo_stats
+ * counter it explains: kind is fail, invalid, gap, nonfunc or deferred.
+ * file is the path relative to the cache directory.
+ */
+void
+rp_obj_invalid(const struct repo *rp, int talid, enum rtype type,
+    const char *kind, const char *file)
+{
+	char	 pbuf[RPLOG_URI_MAX], nbuf[RPLOG_URI_MAX], tbuf[64];
+	char	 fbuf[RPLOG_URI_MAX];
+
+	rplog("parent", "obj_invalid", "rsync=\"%s\" notify=\"%s\" "
+	    "tal=\"%s\" type=%s kind=%s file=\"%s\"",
+	    rplog_str(pbuf, sizeof(pbuf), rp_pp(rp)),
+	    rplog_str(nbuf, sizeof(nbuf), rp->notifyuri),
+	    rplog_str(tbuf, sizeof(tbuf), talid >= 0 && talid < TALSZ_MAX ?
+	    taldescs[talid] : NULL), rp_rtype_name(type), kind,
+	    rplog_str(fbuf, sizeof(fbuf), file));
+}
+
 void
 repo_stat_add_nca(struct nonfunc_ca *nca)
 {
@@ -1815,6 +1872,10 @@ repo_stat_add_nca(struct nonfunc_ca *nca)
 
 			if (nca->defer)
 				rp->stats[nca->talid].certs_nonfunc_deferred++;
+			/* one line per CA: certs_deferred is a subset */
+			rp_obj_invalid(rp, nca->talid, RTYPE_CER,
+			    nca->defer ? "deferred" : "nonfunc",
+			    nca->location);
 
 			break;
 		}

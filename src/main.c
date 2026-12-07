@@ -1156,6 +1156,7 @@ entity_process(struct ibuf *b, struct validation_data *vd, struct stats *st)
 		io_read_buf(b, &ok, sizeof(ok));
 		if (ok == 0) {
 			repo_stat_inc(rp, talid, type, STYPE_FAIL);
+			rp_obj_invalid(rp, talid, type, "fail", file);
 			break;
 		}
 		cert = cert_read(b);
@@ -1182,11 +1183,14 @@ entity_process(struct ibuf *b, struct validation_data *vd, struct stats *st)
 		io_read_buf(b, &ok, sizeof(ok));
 		if (ok == 0) {
 			repo_stat_inc(rp, talid, type, STYPE_FAIL);
+			rp_obj_invalid(rp, talid, type, "fail", file);
 			break;
 		}
 		mft = mft_read(b);
-		if (mft->seqnum_gap)
+		if (mft->seqnum_gap) {
 			repo_stat_inc(rp, talid, type, STYPE_SEQNUM_GAP);
+			rp_obj_invalid(rp, talid, type, "gap", file);
+		}
 		queue_add_from_mft(mft);
 		/* RP measurement: a CA from the history has a valid mft */
 		ncaneedle.certid = mft->certid;
@@ -1204,41 +1208,51 @@ entity_process(struct ibuf *b, struct validation_data *vd, struct stats *st)
 		io_read_buf(b, &ok, sizeof(ok));
 		if (ok == 0) {
 			repo_stat_inc(rp, talid, type, STYPE_FAIL);
+			rp_obj_invalid(rp, talid, type, "fail", file);
 			break;
 		}
 		roa = roa_read(b);
 		if (roa->valid) {
 			roa_insert_vrps(&vd->vrps, roa, rp);
 			ccr_insert_roa(&vd->ccr.vrps, roa);
-		} else
+		} else {
 			repo_stat_inc(rp, talid, type, STYPE_INVALID);
+			rp_obj_invalid(rp, talid, type, "invalid", file);
+		}
 		roa_free(roa);
 		break;
 	case RTYPE_ASPA:
 		io_read_buf(b, &ok, sizeof(ok));
 		if (ok == 0) {
 			repo_stat_inc(rp, talid, type, STYPE_FAIL);
+			rp_obj_invalid(rp, talid, type, "fail", file);
 			break;
 		}
 		aspa = aspa_read(b);
 		if (aspa->valid)
 			aspa_insert_vaps(file, &vd->vaps, aspa, rp);
-		else
+		else {
 			repo_stat_inc(rp, talid, type, STYPE_INVALID);
+			rp_obj_invalid(rp, talid, type, "invalid", file);
+		}
 		aspa_free(aspa);
 		break;
 	case RTYPE_SPL:
 		io_read_buf(b, &ok, sizeof(ok));
 		if (ok == 0) {
-			if (experimental)
+			if (experimental) {
 				repo_stat_inc(rp, talid, type, STYPE_FAIL);
+				rp_obj_invalid(rp, talid, type, "fail", file);
+			}
 			break;
 		}
 		spl = spl_read(b);
 		if (spl->valid)
 			spl_insert_vsps(&vd->vsps, spl, rp);
-		else
+		else {
 			repo_stat_inc(rp, talid, type, STYPE_INVALID);
+			rp_obj_invalid(rp, talid, type, "invalid", file);
+		}
 		spl_free(spl);
 		break;
 	case RTYPE_TAK:
