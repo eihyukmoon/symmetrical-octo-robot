@@ -9,3 +9,5 @@ config.status
 libtool
 src/rpki-client
 src/rpki-client.8
+src/rp_commit.h
+src/rp_commit.h.tmp

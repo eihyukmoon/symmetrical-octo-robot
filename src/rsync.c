@@ -288,50 +288,12 @@ static void
 rp_version(const char *prog)
 {
 	char	 out[512], pbuf[RPLOG_URI_MAX], vbuf[1024];
-	size_t	 len = 0;
-	ssize_t	 n;
-	pid_t	 pid;
-	int	 p[2], st, rv;
+	int	 rv;
 
-	if (pipe2(p, O_CLOEXEC) == -1)
-		return;
-	if ((pid = fork()) == -1) {
-		close(p[0]);
-		close(p[1]);
-		return;
-	}
-	if (pid == 0) {
-		if (dup2(p[1], STDOUT_FILENO) == -1)
-			_exit(127);
-		execlp(prog, prog, "--version", (char *)NULL);
-		_exit(127);
-	}
-	close(p[1]);
-	/* read all of it, keep what fits */
-	for (;;) {
-		char	 buf[512];
-
-		n = read(p[0], buf, sizeof(buf));
-		if (n == -1 && errno == EINTR)
-			continue;
-		if (n <= 0)
-			break;
-		if (len < sizeof(out) - 1) {
-			if ((size_t)n > sizeof(out) - 1 - len)
-				n = sizeof(out) - 1 - len;
-			memcpy(out + len, buf, n);
-			len += n;
-		}
-	}
-	close(p[0]);
-	out[len] = '\0';
-	out[strcspn(out, "\n")] = '\0';
-	while ((rv = waitpid(pid, &st, 0)) == -1 && errno == EINTR)
-		;
+	rv = rp_prog_version(prog, out, sizeof(out));
 	rplog("rsync", "rsync_version", "prog=\"%s\" version=\"%s\" exit=%d",
 	    rplog_str(pbuf, sizeof(pbuf), prog),
-	    rplog_str(vbuf, sizeof(vbuf), out),
-	    rv != -1 && WIFEXITED(st) ? WEXITSTATUS(st) : -1);
+	    rplog_str(vbuf, sizeof(vbuf), out), rv);
 }
 
 /* rsync_end, right after rsync_status() judged the wait status. */

@@ -24,6 +24,8 @@
 #include <sys/time.h>
 #include <sys/tree.h>
 #include <sys/wait.h>
+#include <netinet/in.h>
+#include <arpa/inet.h>
 
 #include <assert.h>
 #include <dirent.h>
@@ -34,6 +36,7 @@
 #include <limits.h>
 #include <poll.h>
 #include <pwd.h>
+#include <resolv.h>
 #include <signal.h>
 #include <stdarg.h>
 #include <stdio.h>
@@ -48,6 +51,16 @@
 
 #include "extern.h"
 #include "version.h"
+
+/* RP measurement: git describe at build time, made by src/Makefile */
+#if defined(__has_include)
+#if __has_include("rp_commit.h")
+#include "rp_commit.h"
+#endif
+#endif
+#ifndef RPKI_BUILD_COMMIT
+#define RPKI_BUILD_COMMIT	"unknown"
+#endif
 
 const char	*tals[TALSZ_MAX];
 const char	*taldescs[TALSZ_MAX];
@@ -278,6 +291,253 @@ rplog_str(char *buf, size_t bufsz, const char *s)
 	}
 
 	return buf;
+}
+
+/*
+ * RP measurement: first line of "<prog> --version" in out (empty if
+ * there is none). Returns the exit status, -1 if it could not be run.
+ * Nothing is written to stderr. Needs the "proc exec" promises.
+ */
+int
+rp_prog_version(const char *prog, char *out, size_t outsz)
+{
+	char	 buf[512];
+	size_t	 len = 0;
+	ssize_t	 n;
+	pid_t	 pid;
+	int	 p[2], st, rv;
+
+	if (outsz == 0)
+		return -1;
+	out[0] = '\0';
+	if (pipe2(p, O_CLOEXEC) == -1)
+		return -1;
+	if ((pid = fork()) == -1) {
+		close(p[0]);
+		close(p[1]);
+		return -1;
+	}
+	if (pid == 0) {
+		if (dup2(p[1], STDOUT_FILENO) == -1)
+			_exit(127);
+		execlp(prog, prog, "--version", (char *)NULL);
+		_exit(127);
+	}
+	close(p[1]);
+	/* read all of it, keep what fits */
+	for (;;) {
+		n = read(p[0], buf, sizeof(buf));
+		if (n == -1 && errno == EINTR)
+			continue;
+		if (n <= 0)
+			break;
+		if (len < outsz - 1) {
+			if ((size_t)n > outsz - 1 - len)
+				n = outsz - 1 - len;
+			memcpy(out + len, buf, n);
+			len += n;
+		}
+	}
+	close(p[0]);
+	out[len] = '\0';
+	out[strcspn(out, "\n")] = '\0';
+	while ((rv = waitpid(pid, &st, 0)) == -1 && errno == EINTR)
+		;
+	if (rv == -1 || !WIFEXITED(st))
+		return -1;
+	return WEXITSTATUS(st);
+}
+
+/*
+ * RP measurement: run_start / run_end of the parent. The environment
+ * is looked at right after option parsing, while exec, inet and rpath
+ * are still pledged and nothing is unveiled; run_start is logged once
+ * the NCA history is loaded, just before the main loop.
+ */
+static struct {
+	uint64_t	 start;		/* getmonotime_ns() at run_start */
+	char		 rsync_version[256];
+	int		 ipv4_route, ipv6_route;
+	char		 resolvers[512];
+} rp_env;
+
+/* 1 if the kernel has a route to addr (UDP connect(2), nothing sent). */
+static int
+rp_route(int af, const char *addr)
+{
+	struct sockaddr_storage	 ss;
+	struct sockaddr_in	*sin = (struct sockaddr_in *)&ss;
+	struct sockaddr_in6	*sin6 = (struct sockaddr_in6 *)&ss;
+	socklen_t		 len;
+	int			 s, ok;
+
+	memset(&ss, 0, sizeof(ss));
+	if (af == AF_INET) {
+		sin->sin_family = AF_INET;
+		sin->sin_port = htons(53);
+		if (inet_pton(AF_INET, addr, &sin->sin_addr) != 1)
+			return 0;
+		len = sizeof(*sin);
+	} else {
+		sin6->sin6_family = AF_INET6;
+		sin6->sin6_port = htons(53);
+		if (inet_pton(AF_INET6, addr, &sin6->sin6_addr) != 1)
+			return 0;
+		len = sizeof(*sin6);
+	}
+	if ((s = socket(af, SOCK_DGRAM, 0)) == -1)
+		return 0;
+	ok = connect(s, (struct sockaddr *)&ss, len) == 0;
+	close(s);
+	return ok;
+}
+
+/* nameserver lines of resolv.conf, comma separated */
+static void
+rp_resolvers(char *out, size_t outsz)
+{
+	FILE	*f;
+	char	*line = NULL, *p, *e;
+	size_t	 linesize = 0;
+
+	out[0] = '\0';
+	if ((f = fopen(_PATH_RESCONF, "r")) == NULL)
+		return;
+	while (getline(&line, &linesize, f) != -1) {
+		p = line + strspn(line, " \t");
+		if (strncmp(p, "nameserver", 10) != 0 ||
+		    (p[10] != ' ' && p[10] != '\t'))
+			continue;
+		p += 10;
+		p += strspn(p, " \t");
+		e = p + strcspn(p, " \t\r\n#;");
+		if (e == p)
+			continue;
+		*e = '\0';
+		if (out[0] != '\0')
+			strlcat(out, ",", outsz);
+		strlcat(out, p, outsz);
+	}
+	free(line);
+	fclose(f);
+}
+
+static void
+rp_run_env(const char *rsync_prog)
+{
+	if (rp_prog_version(rsync_prog, rp_env.rsync_version,
+	    sizeof(rp_env.rsync_version)) == -1 ||
+	    rp_env.rsync_version[0] == '\0')
+		strlcpy(rp_env.rsync_version, "unknown",
+		    sizeof(rp_env.rsync_version));
+	rp_env.ipv4_route = rp_route(AF_INET, "8.8.8.8");
+	rp_env.ipv6_route = rp_route(AF_INET6, "2001:4860:4860::8888");
+	rp_resolvers(rp_env.resolvers, sizeof(rp_env.resolvers));
+}
+
+/*
+ * Append s to out, the home directory part of paths replaced by ~:
+ * where a path starts, at the start of s or after '=', ':' or ','.
+ */
+static void
+rp_tilde_cat(char *out, size_t outsz, const char *s)
+{
+	const char	*home = getenv("HOME"), *s0 = s;
+	size_t		 hl, ol;
+
+	hl = home != NULL ? strlen(home) : 0;
+	while (hl > 1 && home[hl - 1] == '/')
+		hl--;
+	if (hl <= 1) {
+		strlcat(out, s, outsz);
+		return;
+	}
+	while (*s != '\0') {
+		if ((s == s0 || strchr("=:,", s[-1]) != NULL) &&
+		    strncmp(s, home, hl) == 0 &&
+		    (s[hl] == '/' || s[hl] == '\0')) {
+			strlcat(out, "~", outsz);
+			s += hl;
+			continue;
+		}
+		ol = strlen(out);
+		if (ol + 1 >= outsz)
+			return;
+		out[ol] = *s++;
+		out[ol + 1] = '\0';
+	}
+}
+
+static void
+rp_run_start(int argc, char **argv, const char *rsync_prog,
+    time_t start_mono)
+{
+	char	 args[1024], prog[RPLOG_URI_MAX];
+	char	 abuf[2048], pbuf[2 * RPLOG_URI_MAX], vbuf[512];
+	char	 rbuf[1024], cbuf[128];
+	int	 i;
+
+	args[0] = '\0';
+	for (i = 0; i < argc; i++) {
+		if (i > 0)
+			strlcat(args, " ", sizeof(args));
+		rp_tilde_cat(args, sizeof(args), argv[i]);
+	}
+	prog[0] = '\0';
+	rp_tilde_cat(prog, sizeof(prog), rsync_prog);
+
+	rp_env.start = getmonotime_ns();
+	rplog("parent", "run_start", "version=%s commit=\"%s\" argv=\"%s\" "
+	    "rsync_prog=\"%s\" rsync_version=\"%s\" ipv4_route=%d "
+	    "ipv6_route=%d resolvers=\"%s\" nca_history=%d nca_entries=%u "
+	    "timeout=%d repo_timeout=%d deadline_s=%lld", RPKI_VERSION,
+	    rplog_str(cbuf, sizeof(cbuf), RPKI_BUILD_COMMIT),
+	    rplog_str(abuf, sizeof(abuf), args),
+	    rplog_str(pbuf, sizeof(pbuf), prog),
+	    rplog_str(vbuf, sizeof(vbuf), rp_env.rsync_version),
+	    rp_env.ipv4_route, rp_env.ipv6_route,
+	    rplog_str(rbuf, sizeof(rbuf), rp_env.resolvers),
+	    rp_nca_hist_present, rp_nca_hist_entries, timeout, repo_timeout,
+	    deadline != 0 ? (long long)(deadline - start_mono) : 0LL);
+}
+
+/* run_end: the values of the stdout summary, printed right after it. */
+static void
+rp_run_end(const struct stats *st, const struct validation_data *vd,
+    int rc)
+{
+	const struct repotalstats *t = &st->repo_tal_stats;
+	const struct repostats *r = &st->repo_stats;
+	char	 spl[160] = "";
+
+	if (experimental)
+		snprintf(spl, sizeof(spl), " spls=%u spls_fail=%u "
+		    "spls_invalid=%u", t->spls, t->spls_fail,
+		    t->spls_invalid);
+	rplog("parent", "run_end", "processing_s=%lld user_s=%lld "
+	    "system_s=%lld skiplist_entries=%u ccr_mfts_hash=%s "
+	    "ccr_vrps_hash=%s ccr_vaps_hash=%s roas=%u roas_fail=%u "
+	    "roas_invalid=%u aspas=%u aspas_fail=%u aspas_invalid=%u%s "
+	    "brks=%u certs=%u certs_invalid=%u certs_nonfunc=%u "
+	    "certs_deferred=%u tals=%u tals_invalid=%u mfts=%u mfts_fail=%u "
+	    "mfts_gap=%u crls=%u taks=%u repos=%u new_files=%u del_files=%u "
+	    "del_dirs=%u extra_files=%u del_extra_files=%u vrps=%u "
+	    "vrps_uniqs=%u vaps=%u vaps_uniqs=%u vaps_overflowed=%u vsps=%u "
+	    "vsps_uniqs=%u elapsed_us=%llu rc=%d nofetch_reason=%s",
+	    (long long)st->elapsed_time.tv_sec,
+	    (long long)st->user_time.tv_sec,
+	    (long long)st->system_time.tv_sec, st->skiplistentries,
+	    vd->ccr.mfts_hash, vd->ccr.vrps_hash, vd->ccr.vaps_hash,
+	    t->roas, t->roas_fail, t->roas_invalid, t->aspas, t->aspas_fail,
+	    t->aspas_invalid, spl, t->brks, t->certs, t->certs_fail,
+	    t->certs_nonfunc, t->certs_nonfunc_deferred, st->tals,
+	    talsz - st->tals, t->mfts, t->mfts_fail, t->mfts_gap, t->crls,
+	    t->taks, st->repos, r->new_files, r->del_files, r->del_dirs,
+	    r->extra_files, r->del_extra_files, t->vrps, t->vrps_uniqs,
+	    t->vaps, t->vaps_uniqs, t->vaps_overflowed, t->vsps,
+	    t->vsps_uniqs,
+	    (unsigned long long)((getmonotime_ns() - rp_env.start) / 1000),
+	    rc, repo_nofetch_reason());
 }
 
 /*
@@ -1243,6 +1503,8 @@ main(int argc, char *argv[])
 	struct timespec	 start_time, now_time;
 	struct validation_data vd = { 0 };
 	struct nonfunc_ca *nca;
+	char		**rp_argv;
+	int		 rp_argc;
 
 	clock_gettime(CLOCK_MONOTONIC, &start_time);
 
@@ -1367,6 +1629,12 @@ main(int argc, char *argv[])
 		default:
 			goto usage;
 		}
+
+	/* RP measurement: look at the environment while exec is allowed */
+	if (!filemode)
+		rp_run_env(rsync_prog);
+	rp_argc = argc;
+	rp_argv = argv;
 
 	argv += optind;
 	argc -= optind;
@@ -1567,6 +1835,9 @@ main(int argc, char *argv[])
 		err(1, "fchdir");
 
 	nca_history_load();
+
+	if (!filemode)
+		rp_run_start(rp_argc, rp_argv, rsync_prog, start_time.tv_sec);
 
 	while (entity_queue > 0 && !killme) {
 		int polltim;
@@ -1806,6 +2077,8 @@ main(int argc, char *argv[])
 
 	if (outputfiles(&vd, &stats, rc))
 		rc = 1;
+
+	rp_run_end(&stats, &vd, rc);
 
 	printf("Processing time %lld seconds "
 	    "(%lld seconds user, %lld seconds system)\n",

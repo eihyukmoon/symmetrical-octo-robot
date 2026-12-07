@@ -46,6 +46,13 @@ int			nofetch;
 /* RP measurement: why nofetch was set, for repo_try stage=cache reason= */
 static const char	*nofetch_reason = "unknown";
 
+/* RP measurement: why repositories are not fetched, none if they are */
+const char *
+repo_nofetch_reason(void)
+{
+	return nofetch ? nofetch_reason : "none";
+}
+
 enum repo_state {
 	REPO_LOADING = 0,
 	REPO_DONE = 1,

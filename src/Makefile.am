@@ -87,3 +87,24 @@ rpki-client.8: rpki-client.8.in
 		-e 's|@RPKI_OUT_DIR[@]|$(RPKI_OUT_DIR)|g' \
 		-e 's|@RSYNC[@]|$(RSYNC)|g' \
 		'$(srcdir)/rpki-client.8.in' >$@
+
+# RP measurement: rp_commit.h has RPKI_BUILD_COMMIT, the git describe of
+# the source tree at build time, or unknown (no git, no .git). It is
+# rewritten only when the value changes, so main.c is rebuilt then.
+CLEANFILES += rp_commit.h
+
+rpki_client-main.$(OBJEXT): rp_commit.h
+
+rp_commit.h: rp-commit-force
+	@c=unknown; \
+	if test -e '$(top_srcdir)/.git'; then \
+		c=`cd '$(top_srcdir)' && git describe --always --dirty \
+		    2>/dev/null` || c=unknown; \
+		test -n "$$c" || c=unknown; \
+	fi; \
+	echo "#define RPKI_BUILD_COMMIT \"$$c\"" > $@.tmp; \
+	if cmp -s $@.tmp $@; then rm -f $@.tmp; else mv -f $@.tmp $@; fi
+
+rp-commit-force:
+
+.PHONY: rp-commit-force
