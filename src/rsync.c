@@ -278,6 +278,62 @@ rp_err_read(struct rsync *s, int final)
 	}
 }
 
+/*
+ * RP measurement: rsync_version line at startup, the first line of
+ * "<prog> --version". It is not about a repository, so it has no
+ * rsync=/id=/uri= prefix. Nothing is written to stderr, also not when
+ * the version cannot be found out.
+ */
+static void
+rp_version(const char *prog)
+{
+	char	 out[512], pbuf[RPLOG_URI_MAX], vbuf[1024];
+	size_t	 len = 0;
+	ssize_t	 n;
+	pid_t	 pid;
+	int	 p[2], st, rv;
+
+	if (pipe2(p, O_CLOEXEC) == -1)
+		return;
+	if ((pid = fork()) == -1) {
+		close(p[0]);
+		close(p[1]);
+		return;
+	}
+	if (pid == 0) {
+		if (dup2(p[1], STDOUT_FILENO) == -1)
+			_exit(127);
+		execlp(prog, prog, "--version", (char *)NULL);
+		_exit(127);
+	}
+	close(p[1]);
+	/* read all of it, keep what fits */
+	for (;;) {
+		char	 buf[512];
+
+		n = read(p[0], buf, sizeof(buf));
+		if (n == -1 && errno == EINTR)
+			continue;
+		if (n <= 0)
+			break;
+		if (len < sizeof(out) - 1) {
+			if ((size_t)n > sizeof(out) - 1 - len)
+				n = sizeof(out) - 1 - len;
+			memcpy(out + len, buf, n);
+			len += n;
+		}
+	}
+	close(p[0]);
+	out[len] = '\0';
+	out[strcspn(out, "\n")] = '\0';
+	while ((rv = waitpid(pid, &st, 0)) == -1 && errno == EINTR)
+		;
+	rplog("rsync", "rsync_version", "prog=\"%s\" version=\"%s\" exit=%d",
+	    rplog_str(pbuf, sizeof(pbuf), prog),
+	    rplog_str(vbuf, sizeof(vbuf), out),
+	    rv != -1 && WIFEXITED(st) ? WEXITSTATUS(st) : -1);
+}
+
 /* rsync_end, right after rsync_status() judged the wait status. */
 static void
 rp_end(const struct rsync *s, int st, int ok)
@@ -492,6 +548,9 @@ proc_rsync(char *prog, char *bind_addr, int fd)
 	if (pledge("stdio proc exec", NULL) == -1)
 		err(1, "pledge");
 
+	/* RP measurement: version of the rsync program used */
+	rp_version(prog);
+
 	/* Initialise retriever for children exiting. */
 
 	if (sigemptyset(&mask) == -1)
@@ -521,10 +580,11 @@ proc_rsync(char *prog, char *bind_addr, int fd)
 					    s->uri, s->dst, s->compdst,
 					    &s->rp_errfd);
 					s->rp_started = getmonotime_ns();
-					rp_log(s, "rsync_start", " wait_us=%llu",
+					rp_log(s, "rsync_start",
+					    " wait_us=%llu",
 					    (unsigned long long)
-					    (s->rp_started - s->rp_queued) /
-					    1000);
+					    (s->rp_started -
+					    s->rp_queued) / 1000);
 					if (++nprocs >= MAX_RSYNC_REQUESTS)
 						break;
 					if (--npending == 0)
