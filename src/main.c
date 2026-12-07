@@ -1160,6 +1160,7 @@ entity_process(struct ibuf *b, struct validation_data *vd, struct stats *st)
 			break;
 		}
 		cert = cert_read(b);
+		rp_cert_expiring(rp, talid, cert->notafter, file);
 		switch (cert->purpose) {
 		case CERT_PURPOSE_TA:
 			queue_add_from_cert(cert, &vd->ncas);
@@ -1187,6 +1188,8 @@ entity_process(struct ibuf *b, struct validation_data *vd, struct stats *st)
 			break;
 		}
 		mft = mft_read(b);
+		rp_mft_expiring(rp, talid, mft->thisupdate, mft->nextupdate,
+		    file);
 		if (mft->seqnum_gap) {
 			repo_stat_inc(rp, talid, type, STYPE_SEQNUM_GAP);
 			rp_obj_invalid(rp, talid, type, "gap", file);

@@ -545,6 +545,7 @@ mft_buffer(struct ibuf *b, const struct mft *p)
 	io_str_buffer(b, p->seqnum);
 	io_str_buffer(b, p->sia);
 	io_simple_buffer(b, &p->thisupdate, sizeof(p->thisupdate));
+	io_simple_buffer(b, &p->nextupdate, sizeof(p->nextupdate));
 	io_simple_buffer(b, p->mfthash, sizeof(p->mfthash));
 	io_simple_buffer(b, &p->mftsize, sizeof(p->mftsize));
 
@@ -582,6 +583,7 @@ mft_read(struct ibuf *b)
 	io_read_str(b, &p->seqnum);
 	io_read_str(b, &p->sia);
 	io_read_buf(b, &p->thisupdate, sizeof(p->thisupdate));
+	io_read_buf(b, &p->nextupdate, sizeof(p->nextupdate));
 	io_read_buf(b, &p->mfthash, sizeof(p->mfthash));
 	io_read_buf(b, &p->mftsize, sizeof(p->mftsize));
 

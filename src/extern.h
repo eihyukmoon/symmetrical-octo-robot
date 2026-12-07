@@ -1084,6 +1084,19 @@ const char	*repo_nofetch_reason(void);
 void		 rp_repo_stats(int);
 void		 rp_obj_invalid(const struct repo *, int, enum rtype,
 		    const char *, const char *);
+void		 rp_cert_expiring(const struct repo *, int, time_t,
+		    const char *);
+void		 rp_mft_expiring(struct repo *, int, time_t, time_t,
+		    const char *);
+/*
+ * RP measurement: obj_expiring for a cert with at most RP_CERT_EXPIRING_S
+ * seconds left, for a mft with at most RP_MFT_LEFT_RATIO of its validity
+ * (nextUpdate - thisUpdate) left.
+ */
+#define RP_CERT_EXPIRING_S	(7 * 24 * 60 * 60)
+#ifndef RP_MFT_LEFT_RATIO
+#define RP_MFT_LEFT_RATIO	0.2
+#endif
 extern int	 rp_nca_hist_present;
 extern unsigned int rp_nca_hist_entries;
 
