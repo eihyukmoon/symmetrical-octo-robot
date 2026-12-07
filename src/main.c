@@ -1558,6 +1558,13 @@ main(int argc, char *argv[])
 	char		**rp_argv;
 	int		 rp_argc;
 
+	/*
+	 * RP measurement: line buffered stderr, so that a warning goes out
+	 * in one write and an RPLOG line of another process cannot land in
+	 * the middle of it. The output itself is the same.
+	 */
+	setvbuf(stderr, NULL, _IOLBF, BUFSIZ);
+
 	clock_gettime(CLOCK_MONOTONIC, &start_time);
 
 	RB_INIT(&vd.vrps);

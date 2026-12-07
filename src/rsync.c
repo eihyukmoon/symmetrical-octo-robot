@@ -447,6 +447,13 @@ proc_rsync(char *prog, char *bind_addr, int fd)
 	sigset_t		 mask, oldmask;
 	struct rsync		*s, *ns;
 
+	/*
+	 * RP measurement: line buffered stderr, so that a warning goes out
+	 * in one write and an RPLOG line of another process cannot land in
+	 * the middle of it. The output itself is the same.
+	 */
+	setvbuf(stderr, NULL, _IOLBF, BUFSIZ);
+
 	if (pledge("stdio rpath proc exec unveil", NULL) == -1)
 		err(1, "pledge");
 
