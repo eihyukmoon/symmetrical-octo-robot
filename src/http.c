@@ -67,6 +67,7 @@
 #include <zlib.h>
 
 #ifndef HAVE_PLEDGE
+#include <openssl/sha.h>
 #include <openssl/x509.h>
 #endif
 #include <tls.h>
@@ -155,6 +156,8 @@ struct http_connection {
 	unsigned int		rp_tried;	/* failed address attempts */
 	unsigned int		rp_fail_tried;	/* tried= for http_fail connect */
 	size_t			rp_wire;	/* body bytes read, before inflate */
+	SHA256_CTX		rp_sha;		/* body as written to outfd */
+	int			rp_sha_on;	/* 2xx response, body hashed */
 };
 
 LIST_HEAD(http_conn_list, http_connection);
@@ -746,6 +749,27 @@ rp_fail(struct http_connection *conn, const char *stage, const char *fmt, ...)
  * total_us from when the request left the queue, xfer_us from http_req,
  * left out if the request was never sent.
  */
+/*
+ * http_hdr: one line per response status or header line, CRLF already
+ * stripped by http_get_line(). Lines are logged up to RPLOG_HDR_MAX
+ * bytes, longer ones are cut and get truncated=1.
+ */
+#define RPLOG_HDR_MAX	2048
+
+static void
+rp_hdr(struct http_connection *conn, const char *line)
+{
+	char	 pbuf[RPLOG_PREFIX_MAX], raw[RPLOG_HDR_MAX + 1];
+	char	 lbuf[2 * RPLOG_HDR_MAX];
+	size_t	 len = strlen(line);
+
+	strlcpy(raw, line, sizeof(raw));
+	rplog("http", "http_hdr", "%s line=\"%s\"%s",
+	    rp_req_prefix(pbuf, sizeof(pbuf), conn->req),
+	    rplog_str(lbuf, sizeof(lbuf), raw),
+	    len > RPLOG_HDR_MAX ? " truncated=1" : "");
+}
+
 static const char *
 rp_times(char *buf, size_t bufsz, const struct http_request *req)
 {
@@ -1221,12 +1245,28 @@ http_done(struct http_connection *conn, enum http_result res)
 		 * (before inflate, without chunk framing).
 		 */
 		char pbuf[RPLOG_PREFIX_MAX], tbuf[64];
+		char sha[16 + 2 * SHA256_DIGEST_LENGTH] = "";
 
+		/* sha256 of the body as written to outfd, 2xx only */
+		if (conn->rp_sha_on && res == HTTP_OK) {
+			unsigned char md[SHA256_DIGEST_LENGTH];
+			size_t i;
+
+			SHA256_Final(md, &conn->rp_sha);
+			strlcpy(sha, " sha256=", sizeof(sha));
+			for (i = 0; i < sizeof(md); i++) {
+				char hx[3];
+
+				snprintf(hx, sizeof(hx), "%02x", md[i]);
+				strlcat(sha, hx, sizeof(sha));
+			}
+		}
+		conn->rp_sha_on = 0;
 		rplog("http", "http_done",
-		    "%s status=%d bytes=%zu wire_bytes=%zu%s",
+		    "%s status=%d bytes=%zu wire_bytes=%zu%s%s",
 		    rp_req_prefix(pbuf, sizeof(pbuf), conn->req), conn->status,
 		    conn->totalsz, conn->rp_wire,
-		    rp_times(tbuf, sizeof(tbuf), conn->req));
+		    rp_times(tbuf, sizeof(tbuf), conn->req), sha);
 		http_req_done(conn->req->id, res, conn->last_modified);
 		http_req_free(conn->req);
 		conn->req = NULL;
@@ -2035,6 +2075,7 @@ again:
 		if (buf == NULL)
 			goto read_more;
 
+		rp_hdr(conn, buf);	/* RP measurement */
 		if (http_parse_status(conn, buf) == -1) {
 			free(buf);
 			return http_failed(conn);
@@ -2051,6 +2092,8 @@ again:
 			if (buf == NULL)
 				goto read_more;
 
+			if (*buf != '\0')
+				rp_hdr(conn, buf);	/* RP measurement */
 			rv = http_parse_header(conn, buf);
 			free(buf);
 
@@ -2062,6 +2105,10 @@ again:
 
 		conn->totalsz = 0;
 		conn->rp_wire = 0;
+		/* RP measurement: hash the body of a 2xx response */
+		conn->rp_sha_on = http_isok(conn);
+		if (conn->rp_sha_on)
+			SHA256_Init(&conn->rp_sha);
 
 		/* Check status header and decide what to do next */
 		if (http_isok(conn) || http_isredirect(conn)) {
@@ -2353,6 +2400,8 @@ data_write(struct http_connection *conn)
 		return http_failed(conn);
 	}
 
+	if (conn->rp_sha_on)
+		SHA256_Update(&conn->rp_sha, conn->buf, s);
 	conn->totalsz += s;
 	conn->rp_wire += s;	/* RP: not compressed, consumed as is */
 	if (conn->totalsz > MAX_CONTENTLEN) {
@@ -2415,6 +2464,8 @@ data_inflate_write(struct http_connection *conn)
 		return http_failed(conn);
 	}
 
+	if (conn->rp_sha_on)
+		SHA256_Update(&conn->rp_sha, zctx->zbuf, s);
 	conn->totalsz += s;
 	if (conn->totalsz > MAX_CONTENTLEN) {
 		rp_fail(conn, "size", "too much decompressed data offered");
