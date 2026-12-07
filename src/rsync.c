@@ -57,7 +57,7 @@ struct rsync {
 	uint64_t		 rp_started; /* exec_rsync() */
 	int			 rp_errfd; /* read end of the child's stderr */
 	size_t			 rp_len; /* bytes in rp_line */
-	char			 rp_line[1024]; /* partial stderr line */
+	char			 rp_line[4096]; /* partial stderr line */
 };
 
 static TAILQ_HEAD(, rsync)	states = TAILQ_HEAD_INITIALIZER(states);
@@ -172,15 +172,51 @@ rp_since_us(uint64_t start)
 	return (getmonotime_ns() - start) / 1000;
 }
 
-/* One rsync_stderr line from the partial line buffer. */
+/* Copy child output to our stderr, best effort like the child did. */
 static void
-rp_err_line(struct rsync *s)
+rp_write_all(const char *p, size_t len)
+{
+	ssize_t	 w;
+
+	while (len > 0) {
+		w = write(STDERR_FILENO, p, len);
+		if (w == -1) {
+			if (errno == EINTR)
+				continue;
+			return;
+		}
+		p += w;
+		len -= w;
+	}
+}
+
+/*
+ * One line of the child's stderr from the line buffer: the raw line is
+ * copied to our stderr in one write and then logged, so the RPLOG line
+ * always starts a line. nl: the line ended with '\n'. Without it (a
+ * line longer than the buffer, or the end of the output) the RPLOG
+ * line is written first and the raw bytes follow without a '\n', the
+ * rest of the raw line comes with the next piece.
+ */
+static void
+rp_err_line(struct rsync *s, int nl)
 {
 	char	 lbuf[2048];
+	size_t	 len = s->rp_len;
 
-	s->rp_line[s->rp_len] = '\0';
-	rp_log(s, "rsync_stderr", " line=\"%s\"",
-	    rplog_str(lbuf, sizeof(lbuf), s->rp_line));
+	if (nl)
+		s->rp_line[s->rp_len++] = '\n';
+	else {
+		s->rp_line[len] = '\0';
+		rp_log(s, "rsync_stderr", " line=\"%s\"",
+		    rplog_str(lbuf, sizeof(lbuf), s->rp_line));
+	}
+	rp_write_all(s->rp_line, s->rp_len);
+	if (nl) {
+		s->rp_line[len] = '\0';
+		rp_log(s, "rsync_stderr", " line=\"%s\"",
+		    rplog_str(lbuf, sizeof(lbuf), s->rp_line));
+	}
 	s->rp_len = 0;
 }
 
@@ -189,14 +225,14 @@ static void
 rp_err_close(struct rsync *s)
 {
 	if (s->rp_len > 0)
-		rp_err_line(s);
+		rp_err_line(s, 0);
 	close(s->rp_errfd);
 	s->rp_errfd = -1;
 }
 
 /*
  * Read what the child wrote to stderr: copy it unchanged to our stderr,
- * so the output is the same as before, and log it line by line.
+ * so the output is the same as before, and log it, both line by line.
  * Without final read until the pipe is empty. With final (the child
  * was reaped) read up to EOF, but wait at most 1s for data still held
  * by a process the child left behind.
@@ -206,7 +242,7 @@ rp_err_read(struct rsync *s, int final)
 {
 	struct pollfd	 pfd;
 	char		 buf[4096];
-	ssize_t		 n, w, off;
+	ssize_t		 n;
 	size_t		 i;
 
 	while (s->rp_errfd != -1) {
@@ -229,24 +265,15 @@ rp_err_read(struct rsync *s, int final)
 			rp_err_close(s);
 			return;
 		}
-		for (off = 0; off < n; off += w) {
-			w = write(STDERR_FILENO, buf + off, n - off);
-			if (w == -1) {
-				if (errno == EINTR) {
-					w = 0;
-					continue;
-				}
-				break;
-			}
-		}
 		for (i = 0; i < (size_t)n; i++) {
 			if (buf[i] == '\n') {
-				rp_err_line(s);
+				rp_err_line(s, 1);
 				continue;
 			}
 			s->rp_line[s->rp_len++] = buf[i];
+			/* keep room for '\n' or '\0' */
 			if (s->rp_len == sizeof(s->rp_line) - 1)
-				rp_err_line(s);
+				rp_err_line(s, 0);
 		}
 	}
 }
