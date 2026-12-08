@@ -1090,13 +1090,11 @@ void		 rp_mft_expiring(struct repo *, int, time_t, time_t,
 		    const char *);
 /*
  * RP measurement: obj_expiring for a cert with at most RP_CERT_EXPIRING_S
- * seconds left, for a mft with at most RP_MFT_LEFT_RATIO of its validity
- * (nextUpdate - thisUpdate) left.
+ * seconds left until notAfter, for a mft with at most RP_MFT_EXPIRING_S
+ * seconds left until nextUpdate.
  */
 #define RP_CERT_EXPIRING_S	(7 * 24 * 60 * 60)
-#ifndef RP_MFT_LEFT_RATIO
-#define RP_MFT_LEFT_RATIO	0.2
-#endif
+#define RP_MFT_EXPIRING_S	(4 * 60 * 60)
 extern int	 rp_nca_hist_present;
 extern unsigned int rp_nca_hist_entries;
 

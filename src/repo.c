@@ -1914,8 +1914,10 @@ rp_cert_expiring(const struct repo *rp, int talid, time_t notafter,
 }
 
 /*
- * obj_expiring for a mft with at most RP_MFT_LEFT_RATIO of its validity
- * left; also keeps the smallest left_s per TAL for repo_stats.
+ * obj_expiring for a mft with at most RP_MFT_EXPIRING_S seconds left
+ * until nextUpdate; the line also has the share of the validity
+ * (nextUpdate - thisUpdate) that is left. Also keeps the smallest left_s
+ * per TAL for repo_stats.
  */
 void
 rp_mft_expiring(struct repo *rp, int talid, time_t thisupdate,
@@ -1932,10 +1934,10 @@ rp_mft_expiring(struct repo *rp, int talid, time_t thisupdate,
 			rp->rp_mft_min_left[talid] = left;
 		rp->rp_mft_seen[talid] = 1;
 	}
+	if (left > RP_MFT_EXPIRING_S)
+		return;
 	validity = (long long)nextupdate - (long long)thisupdate;
 	ratio = validity > 0 ? (double)left / (double)validity : 0.0;
-	if (ratio > RP_MFT_LEFT_RATIO)
-		return;
 	snprintf(extra, sizeof(extra), " this_update=%s validity_s=%lld "
 	    "left_ratio=%.3f", rp_time_str(ubuf, sizeof(ubuf), thisupdate),
 	    validity, ratio);
