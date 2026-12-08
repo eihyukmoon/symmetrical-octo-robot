@@ -390,7 +390,88 @@ Mask them in a copy and keep the original log.
 
 ## 9. External observation (strace wrapper)
 
-*Planned.* This would run rpki-client under `strace` and convert the external rsync
-children's `connect()` calls into lines such as `rsync_connect rsync=... uri=...
-ip=... result=...`. It would add the connected and timed-out addresses that the
-in-process log cannot see.
+The external rsync is a black box to rpki-client (section 7). `tools/trace/`
+runs rpki-client under `strace(1)` and turns the system calls of the rsync
+children into RPLOG lines with proc `trace`: the DNS queries and every
+connected or timed-out address. rpki-client itself is not changed.
+
+### Usage
+
+```
+tools/trace/rp-trace.sh <dir> -- <rpki-client arguments>
+tools/trace/strace2rplog.py [--merge] <dir>
+```
+
+- `rp-trace.sh` runs `$RPKI_CLIENT` (default `src/rpki-client`) with the
+  arguments after `--`, under `strace -f -ff -ttt -qq -s 256 --seccomp-bpf`.
+  rpki-client's stdout and stderr go to `<dir>/rpki.out` and `<dir>/rpki.log`
+  as without the wrapper, the traces to `<dir>/st.<pid>`, the wall time of the
+  whole wrapper to `<dir>/trace.time`.
+- Traced system calls: `execve`, `clone`, `clone3`, `fork`, `vfork` (process
+  tree), `socket` (type of each descriptor), `connect`, `getsockopt`
+  (`SO_ERROR`, the result of a non-blocking connect), `sendto`, `sendmmsg`,
+  `recvfrom` (DNS). `poll` is not traced; strace always prints signals, so a
+  connect timeout is seen as `SIGALRM`.
+- `strace2rplog.py` writes `<dir>/trace.log`; with `--merge` also
+  `<dir>/merged.log`, the RPLOG lines of `rpki.log` and `trace.log` in timestamp
+  order. It prints a summary, which is also the last line of `trace.log`.
+
+### What rsync does (rsync 3.5.2, Linux, glibc)
+
+1. `getaddrinfo()`: a UDP socket `connect`s to the resolver on port 53 and
+   sends the A and AAAA queries in one `sendmmsg`; the answers come with
+   `recvfrom`. With more than one address, glibc sorts them by `connect`ing a
+   UDP socket to each (no packet is sent); these probes are not attempts.
+2. For each address in order: a TCP socket, `alarm(contimeout)`, `O_NONBLOCK`,
+   `connect` returning `EINPROGRESS`, `poll` every 100 ms, then
+   `getsockopt(SO_ERROR)`: 0 means connected, an errno means refused and so on,
+   and rsync tries the next address. An error returned by `connect` itself
+   (e.g. `ENETUNREACH`) also moves on to the next address.
+3. When `SIGALRM` comes first, rsync exits with 35 at once: **the remaining
+   addresses are not tried.**
+4. A DNS failure ends with exit 10 before any TCP socket.
+
+### Lines
+
+Every line starts with `rsync=`, `id=` and `uri=`. `uri` is the first
+`rsync://` argument of the rsync command; `rsync` and `id` are taken from the
+`rsync_start` line of `rpki.log` with the same `uri` that is closest in time
+(when there is none, `id` is empty and `rsync` is the base of `uri`). Children
+that rsync forks belong to the same `uri`. The timestamp is the strace time of
+the first system call of the event, in the format of section 1, and strings are
+escaped as in section 1.
+
+| Event | Fields | Notes |
+|---|---|---|
+| `rsync_connect` | `ip`, `port`, `family` (4 or 6), `result`, `dur_us`, `attempt`, `candidates`, `untried` | One line per TCP address, in the order tried. `result`: `ok`, `refused`, `unreachable`, `timeout` (`SIGALRM`), `aborted` (the parent's `SIGTERM` came first), `unknown`, or another errno name. `dur_us`: from `connect` to the result. `candidates`: addresses from the sort probe (1 without a probe). `untried`: on the last line when it did not succeed and addresses were left |
+| `rsync_dns` | `resolver`, `qname`, `qtype`, `rcode`, `answers`, `dur_us` | One line per query to port 53. `rcode`: `noerror`, `nxdomain`, `servfail`, ..., `noreply` when no answer was seen. `answers`: the answer count of the reply (CNAMEs count too). `dur_us`: from the query to its answer |
+| `trace_summary` | `rsync_procs`, `rsync_connect`, `rsync_dns`, `unparsed`, `no_rsync_start`, `rsync_no_uri`, `dns_tcp`, `dns_unreadable`, `other_lines` | Last line. `unparsed`: lines of rsync processes that were not understood (the first ones are printed). `rsync_no_uri`: rsync runs without an `rsync://` argument, e.g. `rsync --version` for `run_start`. `other_lines`: trace lines of the rpki-client processes, not looked at |
+
+Example (a timeout with an IPv6 address left):
+
+```
+RPLOG ... trace: rsync_dns rsync="rsync://rpki.example.net/repo" id=12 uri="rsync://rpki.example.net/repo" resolver=10.0.0.1 qname="rpki.example.net." qtype=A rcode=noerror answers=1 dur_us=52521
+RPLOG ... trace: rsync_connect rsync="rsync://rpki.example.net/repo" id=12 uri="rsync://rpki.example.net/repo" ip=192.0.2.46 port=873 family=4 result=timeout dur_us=15000364 attempt=1 candidates=2 untried=1
+```
+
+### Known limitations
+
+- **Linux only**, needs `strace` with `--seccomp-bpf` (5.3 or newer).
+- **Load.** strace slows the rsync children down even when only a few system
+  calls are traced: the attached tracer alone (`-e trace=none`) made a local
+  rsync of 10 000 files take 10 s instead of 0.2–1.5 s, and a network rsync of
+  28 700 files used 11–12 s instead of 1.6 s system time. For a whole run the
+  network dominates: `ripe.tal` took 105 s with and 122 s without strace, with
+  about the same CPU time. A slower rsync can change what times out, so compare
+  runs with care.
+- **The sort probe** only exists when `getaddrinfo()` returned more than one
+  address; `candidates` is otherwise 1. Addresses that glibc drops (e.g. IPv6
+  without a route under `AI_ADDRCONFIG`) are not seen.
+- DNS over TCP (`dns_tcp`), `nscd` or `systemd-resolved` through a local socket
+  and answers longer than 256 bytes are not decoded.
+- `id` is matched by `uri` and time; two rsync runs of the same `uri` close
+  together may be swapped.
+- Another rsync (openrsync) or libc may use other system calls.
+- **Sharing**: `trace.log` and `merged.log` have no user names or home paths,
+  but `resolver` and `ip` show the network (section 8). The raw `st.<pid>`
+  files contain full paths and the environment size; do not share them.

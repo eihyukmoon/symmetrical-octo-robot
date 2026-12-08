@@ -394,7 +394,87 @@ TAL 통계가 없는 저장소는 `tal=""`로 한 줄이 나옵니다.
 
 ## 9. 외부 관측 (strace 래퍼)
 
-*예정.* rpki-client를 `strace` 아래에서 실행하고, 외부 rsync 자식의
-`connect()` 호출을 `rsync_connect rsync=... uri=... ip=... result=...` 같은
-줄로 바꿀 계획입니다. 프로그램 안의 로그로는 볼 수 없는, 연결된 주소와
-타임아웃 난 주소를 더해 줍니다.
+rpki-client에게 외부 rsync는 안을 볼 수 없는 상자입니다(7절). `tools/trace/`는
+rpki-client를 `strace(1)` 아래에서 실행하고, rsync 자식의 시스템 콜을 proc가
+`trace`인 RPLOG 줄로 바꿉니다. DNS 질의와, 연결되거나 타임아웃 난 주소를 하나하나
+보여 줍니다. rpki-client 자체는 바꾸지 않습니다.
+
+### 사용법
+
+```
+tools/trace/rp-trace.sh <디렉터리> -- <rpki-client 인자>
+tools/trace/strace2rplog.py [--merge] <디렉터리>
+```
+
+- `rp-trace.sh`는 `$RPKI_CLIENT`(기본값 `src/rpki-client`)를 `--` 뒤의 인자로
+  `strace -f -ff -ttt -qq -s 256 --seccomp-bpf` 아래에서 실행합니다.
+  rpki-client의 stdout과 stderr는 래퍼 없이 실행할 때와 같은 내용으로
+  `<디렉터리>/rpki.out`, `<디렉터리>/rpki.log`에, 추적 결과는
+  `<디렉터리>/st.<pid>`에, 래퍼 전체의 실행 시간은 `<디렉터리>/trace.time`에
+  남습니다.
+- 추적하는 시스템 콜: `execve`, `clone`, `clone3`, `fork`, `vfork`(프로세스 트리),
+  `socket`(디스크립터 종류), `connect`, `getsockopt`(`SO_ERROR`, non-blocking
+  connect의 결과), `sendto`, `sendmmsg`, `recvfrom`(DNS). `poll`은 추적하지
+  않습니다. strace는 시그널을 항상 출력하므로 연결 타임아웃은 `SIGALRM`으로
+  보입니다.
+- `strace2rplog.py`는 `<디렉터리>/trace.log`를 쓰고, `--merge`를 주면
+  `rpki.log`와 `trace.log`의 RPLOG 줄을 시각 순으로 합친 `<디렉터리>/merged.log`도
+  씁니다. 요약을 출력하고, 같은 요약을 `trace.log`의 마지막 줄로도 남깁니다.
+
+### rsync가 하는 일 (rsync 3.5.2, Linux, glibc)
+
+1. `getaddrinfo()`: UDP 소켓으로 리졸버의 53번 포트에 `connect`하고, A와 AAAA
+   질의를 `sendmmsg` 한 번으로 보낸 뒤 `recvfrom`으로 응답을 받습니다. 주소가
+   둘 이상이면 glibc가 주소마다 UDP 소켓을 `connect`해 보고(패킷은 나가지 않음)
+   순서를 정합니다. 이 정렬용 시도는 연결 시도가 아닙니다.
+2. 주소마다 차례로: TCP 소켓, `alarm(contimeout)`, `O_NONBLOCK`, `EINPROGRESS`를
+   돌려주는 `connect`, 100ms마다 `poll`, 그다음 `getsockopt(SO_ERROR)`. 0이면
+   연결된 것이고, errno이면 거부 등이며 rsync는 다음 주소로 넘어갑니다.
+   `connect` 자체가 돌려준 오류(예: `ENETUNREACH`)도 다음 주소로 넘어갑니다.
+3. `SIGALRM`이 먼저 오면 rsync는 바로 35로 끝납니다. **남은 주소는 시도하지
+   않습니다.**
+4. DNS가 실패하면 TCP 소켓을 만들기 전에 10으로 끝납니다.
+
+### 줄
+
+모든 줄은 `rsync=`, `id=`, `uri=`로 시작합니다. `uri`는 rsync 명령의 첫
+`rsync://` 인자입니다. `rsync`와 `id`는 `rpki.log`에서 `uri`가 같고 시각이 가장
+가까운 `rsync_start` 줄에서 가져옵니다(없으면 `id`는 비고 `rsync`는 `uri`의
+기준 URI). rsync가 fork한 자식도 같은 `uri`에 속합니다. 타임스탬프는 그 이벤트의
+첫 시스템 콜의 strace 시각이고 1절의 형식을 따르며, 문자열 이스케이프도 1절과
+같습니다.
+
+| 이벤트 | 필드 | 설명 |
+|---|---|---|
+| `rsync_connect` | `ip`, `port`, `family`(4 또는 6), `result`, `dur_us`, `attempt`, `candidates`, `untried` | TCP 주소마다 한 줄, 시도한 순서대로. `result`: `ok`, `refused`, `unreachable`, `timeout`(`SIGALRM`), `aborted`(parent의 `SIGTERM`이 먼저 옴), `unknown`, 또는 다른 errno 이름. `dur_us`: `connect`부터 결과까지. `candidates`: 정렬용 시도로 본 주소 수(정렬이 없으면 1). `untried`: 마지막 줄이 성공하지 못했고 남은 주소가 있을 때 그 수 |
+| `rsync_dns` | `resolver`, `qname`, `qtype`, `rcode`, `answers`, `dur_us` | 53번 포트로 보낸 질의마다 한 줄. `rcode`: `noerror`, `nxdomain`, `servfail`, ..., 응답을 못 보면 `noreply`. `answers`: 응답의 answer 개수(CNAME도 셈). `dur_us`: 질의부터 응답까지 |
+| `trace_summary` | `rsync_procs`, `rsync_connect`, `rsync_dns`, `unparsed`, `no_rsync_start`, `rsync_no_uri`, `dns_tcp`, `dns_unreadable`, `other_lines` | 마지막 줄. `unparsed`: rsync 프로세스의 줄 중 해석하지 못한 것(앞의 몇 개는 출력됨). `rsync_no_uri`: `rsync://` 인자가 없는 rsync 실행(예: `run_start`의 `rsync --version`). `other_lines`: rpki-client 프로세스의 추적 줄로, 보지 않음 |
+
+예(IPv6 주소를 남긴 채 타임아웃):
+
+```
+RPLOG ... trace: rsync_dns rsync="rsync://rpki.example.net/repo" id=12 uri="rsync://rpki.example.net/repo" resolver=10.0.0.1 qname="rpki.example.net." qtype=A rcode=noerror answers=1 dur_us=52521
+RPLOG ... trace: rsync_connect rsync="rsync://rpki.example.net/repo" id=12 uri="rsync://rpki.example.net/repo" ip=192.0.2.46 port=873 family=4 result=timeout dur_us=15000364 attempt=1 candidates=2 untried=1
+```
+
+### 알려진 한계
+
+- **Linux 전용**이고, `--seccomp-bpf`를 지원하는 `strace`(5.3 이상)가 필요합니다.
+- **부하.** 추적하는 시스템 콜이 적어도 strace는 rsync 자식을 느리게 합니다.
+  추적기를 붙이기만 해도(`-e trace=none`) 파일 10,000개의 로컬 rsync가
+  0.2~1.5초에서 10초로 늘었고, 파일 28,700개의 네트워크 rsync는 시스템 시간이
+  1.6초에서 11~12초로 늘었습니다. 실행 전체로는 네트워크가 지배적이어서
+  `ripe.tal`이 strace로 105초, strace 없이 122초였고 CPU 시간은 비슷했습니다.
+  rsync가 느려지면 타임아웃 나는 곳이 달라질 수 있으니 실행끼리 비교할 때
+  주의하세요.
+- **정렬용 시도**는 `getaddrinfo()`가 주소를 둘 이상 돌려줄 때만 있습니다. 그렇지
+  않으면 `candidates`는 1입니다. glibc가 걸러 낸 주소(예: `AI_ADDRCONFIG`에서
+  경로 없는 IPv6)는 보이지 않습니다.
+- TCP DNS(`dns_tcp`), 로컬 소켓을 쓰는 `nscd`나 `systemd-resolved`, 256바이트보다
+  긴 응답은 해석하지 않습니다.
+- `id`는 `uri`와 시각으로 맞춥니다. 같은 `uri`의 rsync가 거의 동시에 두 번 돌면
+  뒤바뀔 수 있습니다.
+- 다른 rsync(openrsync)나 libc는 다른 시스템 콜을 쓸 수 있습니다.
+- **공유**: `trace.log`와 `merged.log`에는 사용자 이름이나 홈 경로가 없지만,
+  `resolver`와 `ip`는 네트워크를 보여 줍니다(8절). 원본 `st.<pid>` 파일에는 전체
+  경로가 들어 있으니 공유하지 마세요.
