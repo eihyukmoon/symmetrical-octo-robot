@@ -65,7 +65,7 @@ RPLOG 줄은 원래 rpki-client 경고와 같은 stderr로 나갑니다. `grep '
 |---|---|---|
 | `rsync` | **PP의 키**입니다. 저장소의 rsync 기준 URI(`rsync://host/module`)입니다. TA라면 TAL에 적힌 rsync URI의 기준 URI이고, TAL에 rsync URI가 없으면 빈 값입니다. PP에 관한 모든 줄에 있습니다. | 실행 간에 유지 |
 | `notify` | CA 인증서의 SIA에 적힌 RRDP notification URI입니다. 적힌 그대로이며 정규화하지 않습니다. | 실행 간에 유지 |
-| `id` | **가져오기 채널**의 id입니다. `rrdp` 줄에서는 RRDP 채널(`rrdp_id`), `rsync` 줄에서는 rsync 채널 또는 TA 가져오기, `http` 줄에서는 요청을 가리킵니다. | **한 실행 안에서만** |
+| `id` | **가져오기 채널**의 id입니다. `rrdp` 줄에서는 RRDP 채널(`rrdp_id`), `rsync` 줄에서는 rsync 채널 또는 TA 가져오기를 가리킵니다. `http` 줄에서는 그 요청을 보낸 RRDP 채널이나 TA 가져오기의 id입니다(한 채널의 notification, snapshot, delta 요청은 모두 같은 id를 씁니다). | **한 실행 안에서만** |
 | `repo_id` | `parent` 줄에서 **저장소 객체**(`struct repo`)의 id입니다. (rsync 기준 URI, notify) 쌍마다 하나씩 있습니다. | **한 실행 안에서만** |
 | `rrdp_id`, `rsync_id`, `ta_id` | `repo_try`에서 저장소가 붙은 채널의 `id`입니다. | 한 실행 안에서만 |
 | `tal` | TAL 이름(`ripe`, `apnic` 등)입니다. | 실행 간에 유지 |
@@ -184,8 +184,9 @@ parent: repo_try  ... stage=cache
 
 ### 5.3 비기능 CA 백오프 (parent)
 
-**`nca`**: 필드는 `rsync`, `notify`, `ca`(CA 인증서 경로), `action`입니다. 이력에
-기반한 action에는 `since`, `attempts`, `last_attempt`가 붙고, `-N`을 쓰면
+**`nca`**: 필드는 `rsync`, `notify`, `ca`(CA 인증서 경로), `action`입니다.
+`first`, `defer`, `retry`, `recovered`에는 `since`, `attempts`, `last_attempt`도
+붙습니다(`first`는 `since`가 이번 실행 시각이고 `attempts=1`). `-N`을 쓰면
 `forced=1`도 붙습니다.
 
 | `action` | 의미 |
@@ -196,9 +197,15 @@ parent: repo_try  ... stage=cache
 | `recovered` | 이력에 있었는데 다시 유효한 manifest가 생김 |
 | `first` | 이번 실행에서 처음 비기능이 됨(실행 끝에 기록) |
 
-백오프 이력은 `<cache>/.nca_history`에 있습니다. 일정은 처음 3번은 연속으로
-시도하고, 이후 24시간 동안은 90분마다, 그다음부터는 하루에 한 번입니다.
-여기에 최대 50%의 무작위 지터가 붙습니다.
+백오프 이력은 `<cache>/.nca_history`에 있습니다. 재시도 여부는 다음과 같이
+정합니다(`nca.c`의 `nca_decide_retry()`).
+- 처음 3번은 연달아 시도합니다.
+- 처음 24시간 동안은 마지막 시도 후 90분이 지났으면 재시도합니다. 이 단계에는
+  무작위 요소가 없습니다.
+- 그 밖에는 실행마다 동전을 던져 50% 확률로 미룹니다. 미루지 않은 경우에도,
+  비기능이 된 지 24시간이 지났고 마지막 시도 후 하루가 넘었을 때만 재시도합니다.
+
+그래서 첫날이 지나면 CA는 대략 하루에 한 번, 무작위로 고른 실행에서 재시도됩니다.
 
 그래서 고장 난 PP가 몇 시간 동안 `repo_try`에서 사라질 수 있습니다. 그럴 때는
 그 PP의 `nca action=defer` 줄을 보세요. 9.9의 `-N`에는 버그가 있어서 실제로
@@ -211,7 +218,7 @@ parent: repo_try  ... stage=cache
 | 이벤트 | 필드 | 참고 |
 |---|---|---|
 | `dns_start` | `host`, `port` | `getaddrinfo()`는 블로킹이라 http 프로세스 전체가 멈춥니다 |
-| `dns_ok` | `addrs`(리졸버가 준 순서, 쉼표로 구분), `truncated=1`, `dur_us` | |
+| `dns_ok` | `host`, `port`, `addrs`(리졸버가 준 순서, 쉼표로 구분), `truncated=1`, `dur_us` | |
 | `dns_fail` | `err_code`, `err`(`gai_strerror`), `dur_us` | |
 | `conn_ok` / `conn_fail` | `ip`, `dur_us`, `err` | 시도한 주소마다 하나. 실패하면 다음 주소로 넘어갑니다 |
 | `tls_ok` / `tls_fail` | `ip`, `dur_us`, `err` | TLS가 실패하면 다음 주소로 **넘어가지 않습니다** |
@@ -227,7 +234,7 @@ parent: repo_try  ... stage=cache
   `tls_fail` 줄에 있습니다.
 - `unknown`은 로그가 다루지 못한 실패 경로라는 뜻입니다. 나오면 알려 주세요.
 
-리다이렉트는 같은 origin 안에서만 최대 10번 따라갑니다. 단계마다 `http_hdr`
+리다이렉트는 같은 origin 안에서만 최대 11번 따라갑니다(검사가 `redirect_loop++ > 10`). 단계마다 `http_hdr`
 줄과 `location`이 붙은 `http_done`이 나오고, 다음 요청은 같은 `id`를 씁니다.
 
 ### 5.5 RRDP (rrdp)
@@ -265,7 +272,7 @@ rsync는 원래 인자 그대로 실행합니다:
 
 | 이벤트 | 필드 | 참고 |
 |---|---|---|
-| `rsync_queue` | `compare=0\|1` | 요청을 받음. `compare=1`은 기존 캐시와 `--compare-dest`로 비교한다는 뜻 |
+| `rsync_queue` | `compare=0\|1` | 요청을 받음. `compare=1`: parent가 검증된 캐시를 대상으로 `--compare-dest`를 요청함. 저장소는 항상 1, TA 가져오기는 0 |
 | `rsync_start` | `wait_us` | 자식 프로세스 시작. 동시에 최대 16개까지 돌고, 그 한도에 걸렸을 때만 `wait_us`가 0보다 큽니다 |
 | `rsync_stderr` | `line` | 자식이 stderr에 쓴 줄마다 하나. 같은 줄은 예전처럼 stderr에도 그대로 나갑니다 |
 | `rsync_end` | `result`, `exit` 또는 `signal`, `aborted=1`, `dur_us` | `aborted=1`: parent가 SIGTERM을 보냄(저장소별 제한 시간 또는 마감). 이때 rsync는 20으로 끝납니다 |
@@ -334,8 +341,8 @@ TAL 통계가 없는 저장소는 `tal=""`로 한 줄이 나옵니다.
 
 ## 6. 항상 성립하는 규칙
 
-완전한 실행, 즉 `run_end`가 있는 실행에서는 다음이 항상 성립합니다. 대조
-스크립트(`check_*.py`)가 이것을 확인합니다.
+완전한 실행, 즉 `run_end`가 있는 실행에서는 다음이 항상 성립합니다. 아직 이
+저장소에 없는 대조 스크립트로 확인했습니다.
 
 - `cache`가 아닌 단계의 `repo_try`마다, 같은 `repo_id`의 `repo_end`가 정확히
   하나 뒤따릅니다.
@@ -349,8 +356,11 @@ TAL 통계가 없는 저장소는 `tal=""`로 한 줄이 나옵니다.
   `run_end`와 같습니다. 예외가 하나 있습니다. `del_files`와 `del_extra_files`는
   **더 작을 수 있습니다**. 어느 저장소에도 속하지 않는 파일을 정리할 때 지우면
   전역 합계에만 더해지기 때문입니다.
-- `obj_invalid` 줄을 `(rsync, tal, type, kind)`로 센 값은 `repo_stats`의 해당
-  카운터와 같습니다.
+- `obj_invalid` 줄을 `(rsync, notify, tal, type, kind)`로 센 값은 같은 키의
+  `repo_stats` 카운터와 같습니다. `kind=deferred` 줄은 `certs_nonfunc`와
+  `certs_deferred` 양쪽에 세어지므로, `certs_nonfunc` = `nonfunc` 줄 수 +
+  `deferred` 줄 수입니다. rsync 기준 URI 하나에 notify가 여러 개인 저장소가
+  있으니(예: amazonaws) 키에서 `notify`를 빼지 마세요.
 - `repo_try`에 나온 서로 다른 `repo_id`의 수는 요약의 `Repositories:` 합계
   (`run_end`의 `repos`)와 같습니다.
 

@@ -45,7 +45,7 @@ RPLOG 2026-12-05T03:10:01.046437Z rsync: rsync_stderr rsync="rsync://krill.ca-bc
 ### Reading the log
 
 RPLOG lines share stderr with the ordinary rpki-client warnings. Select them with
-`grep '^RPLOG '`. The warnings are still useful (see `obj_invalid`, section 5.6).
+`grep '^RPLOG '`. The warnings are still useful (see `obj_invalid`, section 5.7).
 
 Lines from different processes are ordered by when they were written, not by
 cause and effect. To order events of one fetch, use the timestamps together
@@ -59,7 +59,7 @@ with the identifiers in section 2.
 |---|---|---|
 | `rsync` | **The PP key.** The rsync base URI (`rsync://host/module`) of the repository. For a TA, the rsync base of the TAL's rsync URI, or empty if the TAL has none. Present on every line that concerns a PP. | Stable across runs |
 | `notify` | RRDP notification URI from the CA certificate's SIA, as published (not normalised). | Stable across runs |
-| `id` | Id of the **fetch channel**: the RRDP channel in `rrdp` lines (`rrdp_id`), the rsync channel or TA fetch in `rsync` lines, the request in `http` lines. | **One run only** |
+| `id` | Id of the **fetch channel**: the RRDP channel in `rrdp` lines (`rrdp_id`), the rsync channel or TA fetch in `rsync` lines, and in `http` lines the RRDP channel or TA fetch that sent the request (the notification, snapshot and delta requests of one channel all share its id). | **One run only** |
 | `repo_id` | Id of the **repository object** (`struct repo`, one per (rsync base, notify) pair) in `parent` lines. | **One run only** |
 | `rrdp_id`, `rsync_id`, `ta_id` | In `repo_try`: the `id` of the channel the repository was attached to. | One run only |
 | `tal` | TAL name (`ripe`, `apnic`, ...). | Stable |
@@ -179,9 +179,10 @@ the channel it joined.
 
 ### 5.3 Non-functional CA backoff (parent)
 
-**`nca`**: fields `rsync`, `notify`, `ca` (CA certificate path), `action`, and
-for history-based actions `since`, `attempts`, `last_attempt`, plus `forced=1`
-with `-N`.
+**`nca`**: fields `rsync`, `notify`, `ca` (CA certificate path), `action`.
+`first`, `defer`, `retry` and `recovered` also have `since`, `attempts` and
+`last_attempt` (for `first`: `since` is this run and `attempts=1`). `forced=1`
+is added with `-N`.
 
 | `action` | Meaning |
 |---|---|
@@ -191,9 +192,17 @@ with `-N`.
 | `recovered` | In the history, has a valid manifest again |
 | `first` | Became non-functional this run (logged at the end of the run) |
 
-The backoff history is `<cache>/.nca_history`. The schedule is 3 attempts in a
-row, then every 90 minutes for 24 hours, then daily, with up to 50% random
-jitter.
+The backoff history is `<cache>/.nca_history`. The retry decision
+(`nca_decide_retry()` in `nca.c`) is:
+- The first 3 attempts are made in a row.
+- During the first 24 hours, a retry happens whenever 90 minutes have passed
+  since the last attempt. There is no randomness in this step.
+- Otherwise each run flips a coin and defers with 50% probability. If it does
+  not defer, it retries only when 24 hours have passed since the CA became
+  non-functional and more than a day has passed since the last attempt.
+
+So after the first day a CA is retried about once a day, on a run picked at
+random.
 
 A broken PP can therefore disappear from `repo_try` for hours. Look for its
 `nca action=defer` lines instead. Note that `-N` is buggy in 9.9: it does not
@@ -206,7 +215,7 @@ Every line starts with `rsync=`, `id=` and `uri=` for the request.
 | Event | Fields | Notes |
 |---|---|---|
 | `dns_start` | `host`, `port` | `getaddrinfo()` is blocking and stalls the whole http process |
-| `dns_ok` | `addrs` (comma separated, resolver order), `truncated=1`, `dur_us` | |
+| `dns_ok` | `host`, `port`, `addrs` (comma separated, resolver order), `truncated=1`, `dur_us` | |
 | `dns_fail` | `err_code`, `err` (`gai_strerror`), `dur_us` | |
 | `conn_ok` / `conn_fail` | `ip`, `dur_us`, `err` | One per address tried; the next address is tried after a failure |
 | `tls_ok` / `tls_fail` | `ip`, `dur_us`, `err` | A TLS failure does **not** move on to the next address |
@@ -222,7 +231,8 @@ Every line starts with `rsync=`, `id=` and `uri=` for the request.
   `tls_fail` lines of the same request.
 - `unknown` means a failure path that the logging does not cover. Please report it.
 
-Redirects are followed only within the same origin, up to 10 times. Each hop
+Redirects are followed only within the same origin, up to 11 hops (the check is
+`redirect_loop++ > 10`). Each hop
 gets its own `http_hdr` lines and an `http_done` with `location`, and the next
 request keeps the same `id`.
 
@@ -262,7 +272,7 @@ external rsync is run unchanged:
 
 | Event | Fields | Notes |
 |---|---|---|
-| `rsync_queue` | `compare=0\|1` | Request received. `compare=1` means `--compare-dest` against the existing cache |
+| `rsync_queue` | `compare=0\|1` | Request received. `compare=1`: the parent asked for `--compare-dest` against the validated cache. Always 1 for a repository, 0 for a TA fetch |
 | `rsync_start` | `wait_us` | Child started. At most 16 run at the same time; `wait_us` > 0 only when that limit was reached |
 | `rsync_stderr` | `line` | One line per line the child wrote to stderr; the same line still goes to stderr as before |
 | `rsync_end` | `result`, `exit` or `signal`, `aborted=1`, `dur_us` | `aborted=1`: the parent sent SIGTERM (per-repository timeout or deadline); rsync then exits with 20 |
@@ -330,8 +340,8 @@ A repository with no TAL statistics gets one line with `tal=""`.
 
 ## 6. Invariants
 
-These hold in every complete run, i.e. one that has a `run_end`. The check
-scripts (`check_*.py`) test them.
+These hold in every complete run, i.e. one that has a `run_end`. They were
+tested with check scripts that are not in this repository yet.
 
 - Every `repo_try` with a stage other than `cache` is followed by exactly one
   `repo_end` for the same `repo_id`.
@@ -345,8 +355,11 @@ scripts (`check_*.py`) test them.
   `repo_id`) equal `run_end`. There is one exception: `del_files` and
   `del_extra_files` can be **smaller**. Files that belong to no repository are
   removed in the cleanup and counted only globally.
-- `obj_invalid` lines counted per `(rsync, tal, type, kind)` equal the
-  `repo_stats` counters.
+- `obj_invalid` lines counted per `(rsync, notify, tal, type, kind)` equal the
+  `repo_stats` counters of the same key. A `kind=deferred` line counts in both
+  `certs_nonfunc` and `certs_deferred`, so `certs_nonfunc` = `nonfunc` lines +
+  `deferred` lines. Keep `notify` in the key: one rsync base can have several
+  notify URIs (e.g. amazonaws).
 - The number of distinct `repo_id` values in `repo_try` equals the
   `Repositories:` total of the summary (`repos` in `run_end`).
 
