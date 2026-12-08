@@ -201,8 +201,15 @@ The backoff history is `<cache>/.nca_history`. The retry decision
   not defer, it retries only when 24 hours have passed since the CA became
   non-functional and more than a day has passed since the last attempt.
 
-So after the first day a CA is retried about once a day, on a run picked at
-random.
+This decision is made per CA when the history is loaded. Then
+`ncas_plan_retries()` batches the retries: when one CA is due, every other CA in
+the history with the same rsync base URI, or (with RRDP on) the same notify URI,
+is retried in the same run, even if its own decision was to defer.
+
+So a single non-functional CA is retried about once a day after the first day,
+on a run picked at random. A PP with several non-functional CAs is retried
+whenever any one of them is due, i.e. more often, and `nca action=retry` can
+appear for a CA that did not meet the one-day condition itself.
 
 A broken PP can therefore disappear from `repo_try` for hours. Look for its
 `nca action=defer` lines instead. Note that `-N` is buggy in 9.9: it does not
