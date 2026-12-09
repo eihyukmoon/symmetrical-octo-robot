@@ -695,7 +695,7 @@ tools/rp-run.sh --strace <디렉터리> -- <rpki-client 인자>
 
 | 이벤트 | 필드 | 설명 |
 |---|---|---|
-| `rsync_connect` | `ip`, `port`, `family`(4 또는 6), `result`, `dur_us`, `attempt`, `candidates`, `untried` | 시도한 주소마다 한 줄, 시도한 순서대로. `result`: `ok`, `refused`, `unreachable`, `timeout`(응답 없음), `aborted`(parent가 먼저 중단시킴), `unknown`, 또는 다른 오류 이름. `dur_us`: 연결 요청부터 결과까지. `attempt`: 몇 번째 주소인지. `candidates`: 조회된 주소 수. `untried`: 마지막 시도가 실패했는데 시도하지 않은 주소가 남았을 때 그 수 |
+| `rsync_connect` | `ip`, `port`, `family`(4 또는 6), `result`, `dur_us`, `attempt`, `candidates`, `untried` | 시도한 주소마다 한 줄, 시도한 순서대로. `result`: `ok`, `refused`, `unreachable`, `timeout`(응답 없음), `aborted`(parent가 먼저 중단시킴), `unknown`, 또는 다른 오류 이름. `dur_us`: 연결 요청부터 결과까지. `attempt`: 몇 번째 주소인지. `candidates`: 조회된 주소 수. `untried`: rsync가 시도하지 않고 남긴 주소 수. 그 rsync의 마지막 `rsync_connect` 줄에만, 그 시도가 실패했는데 후보가 남았을 때만 나옴(rsync가 남은 주소를 두고 포기한 경우) |
 | `rsync_dns` | `resolver`, `qname`, `qtype`, `rcode`, `answers`, `dur_us` | 리졸버에 보낸 질의마다 한 줄. `rcode`: `noerror`, `nxdomain`, `servfail` 등, 응답을 못 받았으면 `noreply`. `answers`: 응답에 든 레코드 수(CNAME 포함). `dur_us`: 질의부터 응답까지 |
 | `trace_summary` | `rsync_procs`, `rsync_connect`, `rsync_dns`, `unparsed`, `no_rsync_start`, `rsync_no_uri`, `dns_tcp`, `dns_unreadable`, `other_lines` | 마지막 줄. 변환 통계입니다. `unparsed`: 해석하지 못한 줄 수. `rsync_no_uri`: `rsync://` 주소 없이 실행된 rsync(예: 버전 확인) |
 
