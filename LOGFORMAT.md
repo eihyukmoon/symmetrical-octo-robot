@@ -131,8 +131,8 @@ tools/rp-run.sh [--strace] <dir> -- <rpki-client arguments>
   - `<dir>/rpki.out`: rpki-client's stdout (summary etc.), as usual.
 - In `run.log`, lines that are not RPLOG (the original warnings) get a time in
   front: a UTC time with microseconds as in RPLOG, then the original line
-  unchanged. It is the time the script received the line, which is practically
-  the time it was written.
+  unchanged. It is the time the script received the line, usually some tens of
+  µs after it was written.
   ```
   2026-12-09T03:42:19.700123Z rpki-client: …/abc.roa: …
   ```
@@ -144,7 +144,7 @@ tools/rp-run.sh [--strace] <dir> -- <rpki-client arguments>
 - The first line of `run.log` is run information written by the script, not by
   rpki-client, so its process name is `rp-run`:
   ```
-  RPLOG <time> rp-run: run_info commit="…" argv="…" rsync_prog="…" rsync_version="…"
+  <time> RPLOG rp-run: run_info commit="…" argv="…" rsync_prog="…" rsync_version="…"
   ```
   | Field | Meaning |
   |---|---|
@@ -159,8 +159,8 @@ tools/rp-run.sh [--strace] <dir> -- <rpki-client arguments>
 ### Line format
 
 ```
-RPLOG <UTC time> <process>: <event> name=value name="value" ...
-RPLOG 2026-12-05T03:10:01.046437Z rsync: rsync_stderr rsync="rsync://krill.ca-bc-01.ssmidge.xyz/repo" id=117 uri="rsync://krill.ca-bc-01.ssmidge.xyz/repo" line="rsync error: ..."
+<UTC time> RPLOG <process>: <event> name=value name="value" ...
+2026-12-05T03:10:01.046437Z RPLOG rsync: rsync_stderr rsync="rsync://krill.ca-bc-01.ssmidge.xyz/repo" id=117 uri="rsync://krill.ca-bc-01.ssmidge.xyz/repo" line="rsync error: ..."
 ```
 
 - **Time**: wall clock, UTC, ISO 8601 with microseconds and a trailing `Z`.
@@ -176,20 +176,26 @@ RPLOG 2026-12-05T03:10:01.046437Z rsync: rsync_stderr rsync="rsync://krill.ca-bc
 - **Marker fields** such as `truncated=1`, `aborted=1` or `file_failed=1` only
   appear when they apply.
 - A line is shorter than 4096 bytes and is written in one piece, so lines from
-  different processes never mix within a line and an RPLOG line always starts at
-  the beginning of a line. The original rpki-client warnings are also written one
+  different processes never mix within a line. The original rpki-client warnings are also written one
   line at a time.
 
 ### Reading the log
 
-`run.log` holds the RPLOG lines together with the time-stamped original
-warnings. Select the RPLOG lines with `grep '^RPLOG '`. The original warnings
+Every line of `run.log` starts with a time; in RPLOG lines the second field is
+`RPLOG`. Select them with `awk '$2 == "RPLOG"' run.log`. The original warnings
 have details that RPLOG does not (e.g. where exactly a syntax error is); look
 them up by the same file path when needed.
 
 Lines from different processes come in the order they were written, not in order
 of cause and effect. To follow one fetch, use the times together with the
 identifiers in section 3.
+
+The order in the file is the order the lines were written. The times are
+mostly increasing, but nearby lines can be out of order by some tens of µs: the
+time of an original warning is when the script received it, and an RPLOG line
+takes its time before it is written. So do not `sort` the file by time; lines
+that belong together, such as a warning and the `obj_fail` right after it, can
+swap places.
 
 ---
 
@@ -709,8 +715,8 @@ with the same `uri` and the closest time (if none is found, `id` is empty and
 Example (two addresses, gave up at the first one that did not answer):
 
 ```
-RPLOG ... trace: rsync_dns rsync="rsync://rpki.example.net/repo" id=12 uri="rsync://rpki.example.net/repo" resolver=10.0.0.1 qname="rpki.example.net." qtype=A rcode=noerror answers=1 dur_us=52521
-RPLOG ... trace: rsync_connect rsync="rsync://rpki.example.net/repo" id=12 uri="rsync://rpki.example.net/repo" ip=192.0.2.46 port=873 family=4 result=timeout dur_us=15000364 attempt=1 candidates=2 untried=1
+... RPLOG trace: rsync_dns rsync="rsync://rpki.example.net/repo" id=12 uri="rsync://rpki.example.net/repo" resolver=10.0.0.1 qname="rpki.example.net." qtype=A rcode=noerror answers=1 dur_us=52521
+... RPLOG trace: rsync_connect rsync="rsync://rpki.example.net/repo" id=12 uri="rsync://rpki.example.net/repo" ip=192.0.2.46 port=873 family=4 result=timeout dur_us=15000364 attempt=1 candidates=2 untried=1
 ```
 
 ### Known limitations

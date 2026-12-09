@@ -130,7 +130,7 @@ tools/rp-run.sh [--strace] <디렉터리> -- <rpki-client 인자>
   - `<디렉터리>/rpki.out`: rpki-client의 stdout(요약 등). 평소와 같습니다.
 - `run.log`에서 RPLOG가 아닌 줄(원래 경고)에는 맨 앞에 시각이 붙습니다. 형식은
   RPLOG와 같은 UTC 마이크로초 시각이고, 그 뒤에 원래 줄이 그대로 옵니다. 이 시각은
-  스크립트가 그 줄을 받은 시각이라, 실제 출력 시각과 거의 같습니다.
+  스크립트가 그 줄을 받은 시각이라, 실제 출력 시각보다 보통 수십 µs 늦습니다.
   ```
   2026-12-09T03:42:19.700123Z rpki-client: …/abc.roa: …
   ```
@@ -142,7 +142,7 @@ tools/rp-run.sh [--strace] <디렉터리> -- <rpki-client 인자>
 - `run.log`의 첫 줄은 스크립트가 남기는 실행 정보입니다. rpki-client가 아니라
   스크립트가 쓰는 줄이라 프로세스 이름이 `rp-run`입니다.
   ```
-  RPLOG <시각> rp-run: run_info commit="…" argv="…" rsync_prog="…" rsync_version="…"
+  <시각> RPLOG rp-run: run_info commit="…" argv="…" rsync_prog="…" rsync_version="…"
   ```
   | 필드 | 의미 |
   |---|---|
@@ -157,8 +157,8 @@ tools/rp-run.sh [--strace] <디렉터리> -- <rpki-client 인자>
 ### 줄 형식
 
 ```
-RPLOG <UTC 시각> <프로세스>: <이벤트> 이름=값 이름="값" ...
-RPLOG 2026-12-05T03:10:01.046437Z rsync: rsync_stderr rsync="rsync://krill.ca-bc-01.ssmidge.xyz/repo" id=117 uri="rsync://krill.ca-bc-01.ssmidge.xyz/repo" line="rsync error: ..."
+<UTC 시각> RPLOG <프로세스>: <이벤트> 이름=값 이름="값" ...
+2026-12-05T03:10:01.046437Z RPLOG rsync: rsync_stderr rsync="rsync://krill.ca-bc-01.ssmidge.xyz/repo" id=117 uri="rsync://krill.ca-bc-01.ssmidge.xyz/repo" line="rsync error: ..."
 ```
 
 - **시각**: 벽시계 시각입니다. UTC, 마이크로초 단위의 ISO 8601이고 끝에 `Z`가
@@ -175,17 +175,22 @@ RPLOG 2026-12-05T03:10:01.046437Z rsync: rsync_stderr rsync="rsync://krill.ca-bc
 - `truncated=1`, `aborted=1`, `file_failed=1` 같은 **표시용 필드**는 해당할 때만
   나옵니다.
 - 한 줄은 4096바이트보다 짧고 한 번에 출력됩니다. 그래서 여러 프로세스의 줄이
-  한 줄 안에서 섞이지 않고, RPLOG 줄은 항상 줄 맨 앞에서 시작합니다. 원래
+  한 줄 안에서 섞이지 않습니다. 원래
   rpki-client 경고도 한 줄씩 한 번에 출력되도록 했습니다.
 
 ### 로그 읽기
 
-`run.log`에는 RPLOG 줄과 시각이 붙은 원래 경고가 함께 있습니다. RPLOG만 보려면
-`grep '^RPLOG '`로 골라내면 됩니다. 원래 경고에는 RPLOG에 없는 세부 내용(예:
+`run.log`의 모든 줄은 시각으로 시작하고, RPLOG 줄은 두 번째 칸이 `RPLOG`입니다.
+RPLOG만 보려면 `awk '$2 == "RPLOG"' run.log`로 골라내면 됩니다. 원래 경고에는 RPLOG에 없는 세부 내용(예:
 구문 오류의 구체적인 위치)이 있으니, 필요하면 같은 파일 경로로 찾아보세요.
 
 여러 프로세스의 줄은 원인과 결과 순서가 아니라 출력된 순서로 나옵니다. 한
 가져오기에 속한 줄들을 순서대로 보려면, 시각과 3절의 식별자를 함께 쓰세요.
+
+파일 안의 순서가 실제로 쓰인 순서입니다. 시각은 대체로 오름차순이지만, 가까운
+줄끼리는 수십 µs쯤 뒤바뀔 수 있습니다. 원래 경고의 시각은 스크립트가 받은 시각이고,
+RPLOG 줄은 시각을 잡은 뒤에 쓰기 때문입니다. 그래서 파일을 시각으로 `sort`하지
+마세요. 경고와 그 바로 뒤의 `obj_fail`처럼 붙어 있는 줄의 순서가 바뀔 수 있습니다.
 
 ---
 
@@ -697,8 +702,8 @@ tools/rp-run.sh --strace <디렉터리> -- <rpki-client 인자>
 예(주소가 2개인데 첫 주소에서 응답이 없어 포기한 경우):
 
 ```
-RPLOG ... trace: rsync_dns rsync="rsync://rpki.example.net/repo" id=12 uri="rsync://rpki.example.net/repo" resolver=10.0.0.1 qname="rpki.example.net." qtype=A rcode=noerror answers=1 dur_us=52521
-RPLOG ... trace: rsync_connect rsync="rsync://rpki.example.net/repo" id=12 uri="rsync://rpki.example.net/repo" ip=192.0.2.46 port=873 family=4 result=timeout dur_us=15000364 attempt=1 candidates=2 untried=1
+... RPLOG trace: rsync_dns rsync="rsync://rpki.example.net/repo" id=12 uri="rsync://rpki.example.net/repo" resolver=10.0.0.1 qname="rpki.example.net." qtype=A rcode=noerror answers=1 dur_us=52521
+... RPLOG trace: rsync_connect rsync="rsync://rpki.example.net/repo" id=12 uri="rsync://rpki.example.net/repo" ip=192.0.2.46 port=873 family=4 result=timeout dur_us=15000364 attempt=1 candidates=2 untried=1
 ```
 
 ### 알려진 한계
