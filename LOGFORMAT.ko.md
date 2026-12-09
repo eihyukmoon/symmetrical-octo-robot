@@ -66,10 +66,22 @@ RPLOG 줄은 원래 rpki-client 경고와 같은 stderr로 나갑니다. `grep '
 | `rsync` | **PP의 키**입니다. 저장소의 rsync 기준 URI(`rsync://host/module`)입니다. TA라면 TAL에 적힌 rsync URI의 기준 URI이고, TAL에 rsync URI가 없으면 빈 값입니다. PP에 관한 모든 줄에 있습니다. | 실행 간에 유지 |
 | `notify` | CA 인증서의 SIA에 적힌 RRDP notification URI입니다. 적힌 그대로이며 정규화하지 않습니다. | 실행 간에 유지 |
 | `id` | **가져오기 채널**의 id입니다. `rrdp` 줄에서는 RRDP 채널(`rrdp_id`), `rsync` 줄에서는 rsync 채널 또는 TA 가져오기를 가리킵니다. `http` 줄에서는 그 요청을 보낸 RRDP 채널이나 TA 가져오기의 id입니다(한 채널의 notification, snapshot, delta 요청은 모두 같은 id를 씁니다). | **한 실행 안에서만** |
-| `repo_id` | `parent` 줄에서 **저장소 객체**(`struct repo`)의 id입니다. (rsync 기준 URI, notify) 쌍마다 하나씩 있습니다. | **한 실행 안에서만** |
+| `repo_id` | `parent` 줄에서 **저장소 객체**(`struct repo`)의 id입니다. rpki-client가 PP 하나를 관리하려고 만드는 기록입니다. 아래 설명을 보세요. | **한 실행 안에서만** |
 | `rrdp_id`, `rsync_id`, `ta_id` | `repo_try`에서 저장소가 붙은 채널의 `id`입니다. | 한 실행 안에서만 |
 | `tal` | TAL 이름(`ripe`, `apnic` 등)입니다. | 실행 간에 유지 |
 | `file` | 캐시 디렉터리 기준 객체 경로입니다. | 실행 간에 유지 |
+
+**`repo_id`는 CA마다가 아니라 PP마다 하나입니다.** rpki-client는 CA 인증서를
+처리할 때, rsync 기준 URI와 notify URI가 같은(둘 다 notify가 없는 경우 포함)
+저장소 객체가 이미 있는지 찾고, 없을 때만 새로 만듭니다. 그래서 한 PP에 게시하는
+CA들은 모두 같은 `repo_id`를 씁니다. 예를 들어 `rsync://rpki.ripe.net/repository`에
+있는 수천 개의 CA는 `repo_id` 하나를 함께 씁니다. 세부 사항은 다음과 같습니다.
+- rsync 기준 URI가 같아도 notify URI가 다르거나, 한쪽만 notify가 있으면 서로 다른
+  객체가 됩니다(예: amazonaws PP는 rsync 기준 URI 하나에 notify URI가 3개).
+- TAL은 구분하지 않습니다. 여러 TAL에서 도달한 PP도 객체는 하나입니다. TAL별
+  숫자는 저장소×TAL마다 한 줄씩 나오는 `repo_stats`에 있습니다.
+- TA는 TAL마다 따로 객체가 생기고, 키는 TAL의 첫 번째 URI(대개 `https://`)입니다.
+  그래도 `rsync=` 필드에는 TAL의 rsync URI를 기준 URI로 바꾼 값이 찍힙니다.
 
 **`id`와 `repo_id`는 서로 다른 대상입니다.** 모든 id는 같은 카운터에서 나와서
 값이 겹치지는 않습니다. 하지만 채널 하나가 여러 저장소를 맡을 수 있습니다.

@@ -60,10 +60,24 @@ with the identifiers in section 2.
 | `rsync` | **The PP key.** The rsync base URI (`rsync://host/module`) of the repository. For a TA, the rsync base of the TAL's rsync URI, or empty if the TAL has none. Present on every line that concerns a PP. | Stable across runs |
 | `notify` | RRDP notification URI from the CA certificate's SIA, as published (not normalised). | Stable across runs |
 | `id` | Id of the **fetch channel**: the RRDP channel in `rrdp` lines (`rrdp_id`), the rsync channel or TA fetch in `rsync` lines, and in `http` lines the RRDP channel or TA fetch that sent the request (the notification, snapshot and delta requests of one channel all share its id). | **One run only** |
-| `repo_id` | Id of the **repository object** (`struct repo`, one per (rsync base, notify) pair) in `parent` lines. | **One run only** |
+| `repo_id` | Id of the **repository object** (`struct repo`) in `parent` lines: rpki-client's record of one PP. See below. | **One run only** |
 | `rrdp_id`, `rsync_id`, `ta_id` | In `repo_try`: the `id` of the channel the repository was attached to. | One run only |
 | `tal` | TAL name (`ripe`, `apnic`, ...). | Stable |
 | `file` | Object path relative to the cache directory. | Stable |
+
+**`repo_id` is per PP, not per CA.** When rpki-client processes a CA
+certificate, it looks for a repository object with the same rsync base URI and
+the same notify URI (or both without one). It creates a new object only if none
+exists. So all the CAs that publish in one PP share one `repo_id`. For example,
+the thousands of CAs hosted at `rsync://rpki.ripe.net/repository` have a single
+`repo_id`. Details:
+- The same rsync base with a different notify URI, or with and without one, gives
+  separate objects (e.g. the amazonaws PPs: one rsync base, three notify URIs).
+- The TAL does not matter: a PP reached from several TALs is one object. Per-TAL
+  numbers are in `repo_stats`, which has one line per repository and TAL.
+- A trust anchor gets its own object per TAL, keyed by the TAL's first URI
+  (usually an `https://` URI). Its `rsync=` field still shows the rsync base of
+  the TAL's rsync URI.
 
 **`id` and `repo_id` are different things.** All ids come from one counter, so
 the values never collide. But a channel can serve several repositories:
