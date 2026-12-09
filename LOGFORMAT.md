@@ -103,7 +103,34 @@ name of the process that wrote it.
 
 ---
 
-## 2. Line format
+## 2. Running and line format
+
+### Running: `tools/rp-run.sh`
+
+Run rpki-client with this script:
+```
+tools/rp-run.sh [--strace] <dir> -- <rpki-client arguments>
+```
+- It runs `$RPKI_CLIENT` (default `src/rpki-client`) with the arguments after `--`.
+- The result is two files:
+  - `<dir>/run.log`: all of rpki-client's stderr, the RPLOG lines and the original
+    rpki-client warnings in the order they were written.
+  - `<dir>/rpki.out`: rpki-client's stdout (summary etc.), as usual.
+- In `run.log`, lines that are not RPLOG (the original warnings) get a time in
+  front: a UTC time with microseconds as in RPLOG, then the original line
+  unchanged. It is the time the script received the line, which is practically
+  the time it was written.
+  ```
+  2026-12-09T03:42:19.700123Z rpki-client: …/abc.roa: …
+  ```
+- The exit code is rpki-client's. The script prints the elapsed time as one line
+  on its stderr (`rp-run: rc=… elapsed_s=…`).
+- If the directory already has `run.log`, `rpki.out` or `st.*`, it stops instead
+  of overwriting. Use a new directory for each run.
+- Without `python3`, stderr goes to `run.log` unchanged, without times.
+- `--strace` is the optional feature of section 10.
+
+### Line format
 
 ```
 RPLOG <UTC time> <process>: <event> name=value name="value" ...
@@ -129,8 +156,10 @@ RPLOG 2026-12-05T03:10:01.046437Z rsync: rsync_stderr rsync="rsync://krill.ca-bc
 
 ### Reading the log
 
-RPLOG lines share stderr with the original rpki-client warnings. Select them with
-`grep '^RPLOG '`. The warnings are still useful (see `obj_invalid`, section 6.7).
+`run.log` holds the RPLOG lines together with the time-stamped original
+warnings. Select the RPLOG lines with `grep '^RPLOG '`. The original warnings
+have details that RPLOG does not (e.g. where exactly a syntax error is); look
+them up by the same file path when needed.
 
 Lines from different processes come in the order they were written, not in order
 of cause and effect. To follow one fetch, use the times together with the
@@ -527,8 +556,8 @@ scripts that are not in this repository yet.
 
 - **External rsync is a black box.** The connected IP, the transfer size and
   per-file information happen inside a program outside rpki-client and are not
-  in this log. To find out where a connection got stuck, the optional tool in
-  section 10 can be used.
+  in this log. To find out where a connection got stuck, `rp-run.sh --strace`
+  (section 10) can be used.
 - **DNS** is only the address list the operating system returns: no queries to
   the resolver, no TTLs, no CNAME chain.
 - **IPv6**: where IPv6 does not work, a `conn_fail` to an IPv6 address fails at
@@ -550,8 +579,13 @@ Values that could identify the person or machine that made the log are left out:
 - the user name and home directory (shown as `~` in `argv`);
 - the host name.
 
-The `ip` field can show the network the log was made from.
-Check it before sharing.
+The `ip` field, and the `resolver` field of `rsync_dns` lines made with
+`--strace`, can show the network the log was made from. Check them before
+sharing.
+
+If rpki-client is run with wrong arguments, its error message contains the
+absolute path of the rpki-client binary, including the home directory. Normal
+runs do not have it.
 
 Some fields hold whatever the servers sent and may need masking before sharing:
 - `http_hdr` lines with `Set-Cookie` (e.g. Cloudflare `__cf_bm`, load balancer
@@ -561,15 +595,15 @@ Mask them in a copy and keep the original log.
 
 ---
 
-## 10. Optional tool: strace wrapper
+## 10. Optional feature: `--strace`
 
 **A tool to turn on when needed.** Use it to see which address a PP that fell
 back to rsync connected to, or got stuck at. You can run all PPs as usual, or one
 PP with `-H`. What to watch out for is under "Running all PPs" and "Known
 limitations" below.
 
-The external rsync is a program rpki-client cannot see into (section 8).
-`tools/trace/` runs rpki-client under `strace(1)` and turns the DNS queries and
+The external rsync is a program rpki-client cannot see into (section 8). With
+`--strace`, `rp-run.sh` runs rpki-client under `strace(1)` and turns the DNS queries and
 connection attempts that rsync asks the operating system for into RPLOG-style
 lines (process name `trace`). They show which address rsync connected to and
 which one did not answer. rpki-client itself is not changed.
@@ -577,22 +611,16 @@ which one did not answer. rpki-client itself is not changed.
 ### Usage
 
 ```
-tools/trace/rp-trace.sh <dir> -- <rpki-client arguments>
+tools/rp-run.sh --strace <dir> -- <rpki-client arguments>
 ```
 
-One command runs and converts:
-- It runs `$RPKI_CLIENT` (default `src/rpki-client`) with the arguments after `--`
-  under `strace`. rpki-client's stdout and stderr, with the same content as usual,
-  go to `<dir>/rpki.out` and `<dir>/rpki.log`.
-- When the run ends (successfully or not), it converts the traces into
-  `<dir>/trace.log` and `<dir>/merged.log` (the RPLOG lines of `rpki.log` and
-  `trace.log` in time order). The last line of `trace.log` is a conversion
-  summary.
-- `<dir>/st.<pid>` (raw traces) and `<dir>/trace.time` (wall time) are also left.
-- The exit code is rpki-client's. If the conversion fails or `python3` is missing,
-  it only warns.
-- To convert the raw traces again later (e.g. after changing the converter), run
-  `tools/trace/strace2rplog.py --merge <dir>` on its own.
+- The result is the same two files as without `--strace` (`run.log`,
+  `rpki.out`). The converted lines (`rsync_dns`, `rsync_connect`) are put into
+  `run.log` where their times fit, and the last line is the conversion summary
+  (`trace_summary`). The order of the existing lines is not changed.
+- The raw traces (`st.<pid>`) are removed after the conversion. If the conversion
+  fails or `python3` is missing, they are kept with a warning; fix the problem and
+  convert again with `tools/trace/strace2rplog.py <dir>`.
 
 ### Running all PPs
 
@@ -625,7 +653,7 @@ every PP that fell back to rsync in one go. Keep in mind:
 ### Lines
 
 Every line starts with `rsync=`, `id=` and `uri=`. `uri` is the `rsync://` URI
-given to rsync. `rsync` and `id` come from the `rsync_start` line in `rpki.log`
+given to rsync. `rsync` and `id` come from the `rsync_start` line in `run.log`
 with the same `uri` and the closest time (if none is found, `id` is empty and
 `rsync` is the base of `uri`). Time and string notation follow section 2.
 
@@ -655,9 +683,9 @@ RPLOG ... trace: rsync_connect rsync="rsync://rpki.example.net/repo" id=12 uri="
 - `id` is matched by `uri` and time. Two rsync runs for the same `uri` at almost
   the same time could be swapped.
 - Another rsync (openrsync) or another libc may behave differently.
-- **Sharing**: `trace.log` and `merged.log` contain no user name or home path, but
-  `resolver` and `ip` show the network (section 9). The raw `st.<pid>` files
-  contain full paths; do not share them.
+- **Sharing**: the converted lines contain no user name or home path, but
+  `resolver` and `ip` show the network (section 9). `st.<pid>` files left after a
+  failed conversion contain full paths; do not share them.
 
 ---
 
@@ -675,4 +703,4 @@ RPLOG ... trace: rsync_connect rsync="rsync://rpki.example.net/repo" id=12 uri="
 | rsync | `src/rsync.c` |
 | Expiry thresholds | `RP_MFT_EXPIRING_S` (4 h), `RP_CERT_EXPIRING_S` (7 days) |
 | Length limits | URIs 512 bytes (`RPLOG_URI_MAX`), header lines 2048 bytes |
-| strace wrapper | `tools/trace/rp-trace.sh`, `tools/trace/strace2rplog.py` |
+| Run script | `tools/rp-run.sh`, time stamps `tools/rp-stamp.py`, strace conversion `tools/trace/strace2rplog.py` |

@@ -103,7 +103,33 @@ rpki-client는 일을 여러 프로세스에 나눠 맡깁니다. RPLOG 줄은 �
 
 ---
 
-## 2. 줄 형식
+## 2. 실행과 줄 형식
+
+### 실행: `tools/rp-run.sh`
+
+rpki-client는 이 스크립트로 실행합니다.
+```
+tools/rp-run.sh [--strace] <디렉터리> -- <rpki-client 인자>
+```
+- `$RPKI_CLIENT`(기본값 `src/rpki-client`)를 `--` 뒤의 인자로 실행합니다.
+- 결과는 두 파일입니다.
+  - `<디렉터리>/run.log`: rpki-client의 stderr 전체. RPLOG 줄과 원래 rpki-client
+    경고가 출력된 순서대로 들어 있습니다.
+  - `<디렉터리>/rpki.out`: rpki-client의 stdout(요약 등). 평소와 같습니다.
+- `run.log`에서 RPLOG가 아닌 줄(원래 경고)에는 맨 앞에 시각이 붙습니다. 형식은
+  RPLOG와 같은 UTC 마이크로초 시각이고, 그 뒤에 원래 줄이 그대로 옵니다. 이 시각은
+  스크립트가 그 줄을 받은 시각이라, 실제 출력 시각과 거의 같습니다.
+  ```
+  2026-12-09T03:42:19.700123Z rpki-client: …/abc.roa: …
+  ```
+- 종료 코드는 rpki-client의 종료 코드입니다. 걸린 시간은 스크립트가 stderr에 한
+  줄(`rp-run: rc=… elapsed_s=…`)로 알려 줍니다.
+- 디렉터리에 이미 `run.log`, `rpki.out`, `st.*` 중 하나라도 있으면 덮어쓰지 않고
+  멈춥니다. 실행마다 새 디렉터리를 쓰세요.
+- `python3`가 없으면 시각을 붙이지 않고 stderr를 그대로 `run.log`에 씁니다.
+- `--strace`는 10절의 선택 기능입니다.
+
+### 줄 형식
 
 ```
 RPLOG <UTC 시각> <프로세스>: <이벤트> 이름=값 이름="값" ...
@@ -129,8 +155,9 @@ RPLOG 2026-12-05T03:10:01.046437Z rsync: rsync_stderr rsync="rsync://krill.ca-bc
 
 ### 로그 읽기
 
-RPLOG 줄은 원래 rpki-client 경고와 같은 stderr로 나옵니다. `grep '^RPLOG '`로
-골라내면 됩니다. 원래 경고도 쓸모가 있습니다(6.7절 `obj_invalid` 참고).
+`run.log`에는 RPLOG 줄과 시각이 붙은 원래 경고가 함께 있습니다. RPLOG만 보려면
+`grep '^RPLOG '`로 골라내면 됩니다. 원래 경고에는 RPLOG에 없는 세부 내용(예:
+구문 오류의 구체적인 위치)이 있으니, 필요하면 같은 파일 경로로 찾아보세요.
 
 여러 프로세스의 줄은 원인과 결과 순서가 아니라 출력된 순서로 나옵니다. 한
 가져오기에 속한 줄들을 순서대로 보려면, 시각과 3절의 식별자를 함께 쓰세요.
@@ -522,7 +549,7 @@ TAL별 통계가 없는 저장소는 `tal=""`로 한 줄이 나옵니다.
 
 - **외부 rsync는 안을 볼 수 없습니다.** 연결한 IP, 전송 크기, 파일별 정보는
   rpki-client 밖의 프로그램 안에서 일어나는 일이라 이 로그에 없습니다. 어느 주소에서
-  막혔는지 진단해야 하면 10절의 선택 도구를 쓸 수 있습니다.
+  막혔는지 진단해야 하면 `rp-run.sh --strace`(10절)를 쓸 수 있습니다.
 - **DNS**는 운영체제가 돌려준 주소 목록뿐입니다. 리졸버에 보낸 질의, TTL, CNAME
   체인은 없습니다.
 - **IPv6**: IPv6 연결이 안 되는 환경에서는 IPv6 주소로의 `conn_fail`이
@@ -544,8 +571,11 @@ TAL별 통계가 없는 저장소는 `tal=""`로 한 줄이 나옵니다.
 - 사용자 이름과 홈 디렉터리(`argv`에서 `~`로 표시).
 - 호스트 이름.
 
-`ip` 필드는 로그를 만든 네트워크를 보여 줄 수 있습니다.
-공유하기 전에 확인하세요.
+`ip` 필드와 `--strace`로 만든 `rsync_dns` 줄의 `resolver` 필드는 로그를 만든
+네트워크를 보여 줄 수 있습니다. 공유하기 전에 확인하세요.
+
+rpki-client가 잘못된 인자로 실행되면, 그 오류 메시지에 rpki-client 실행 파일의
+절대 경로(홈 디렉터리 포함)가 찍힙니다. 정상 실행 로그에는 나오지 않습니다.
 
 일부 필드에는 서버가 보낸 값이 그대로 들어 있어서, 공유하기 전에 가려야 할 수
 있습니다.
@@ -556,15 +586,15 @@ TAL별 통계가 없는 저장소는 `tal=""`로 한 줄이 나옵니다.
 
 ---
 
-## 10. 선택 도구: strace 래퍼
+## 10. 선택 기능: `--strace`
 
 **필요할 때만 켜는 도구입니다.** rsync로 넘어간 PP가 어느 주소에 연결했는지,
 어느 주소에서 막혔는지를 알고 싶을 때 씁니다. 평소처럼 모든 PP를 돌려도 되고,
 `-H`로 PP 하나만 볼 수도 있습니다. 조심할 점은 아래 "모든 PP를 돌릴 때"와 "알려진
 한계"에 있습니다.
 
-외부 rsync는 rpki-client가 안을 볼 수 없는 프로그램입니다(8절). `tools/trace/`는
-rpki-client를 `strace(1)` 아래에서 실행해서, rsync가 운영체제에 요청한 일 중
+외부 rsync는 rpki-client가 안을 볼 수 없는 프로그램입니다(8절). `--strace`를 주면
+`rp-run.sh`가 rpki-client를 `strace(1)` 아래에서 실행해서, rsync가 운영체제에 요청한 일 중
 DNS 질의와 연결 시도를 RPLOG 형식의 줄(프로세스 이름 `trace`)로 바꿉니다. 어느
 주소에 연결했는지, 어느 주소에서 응답이 없었는지를 보여 줍니다. rpki-client 자체는
 바꾸지 않습니다.
@@ -572,22 +602,16 @@ DNS 질의와 연결 시도를 RPLOG 형식의 줄(프로세스 이름 `trace`)�
 ### 사용법
 
 ```
-tools/trace/rp-trace.sh <디렉터리> -- <rpki-client 인자>
+tools/rp-run.sh --strace <디렉터리> -- <rpki-client 인자>
 ```
 
-명령 하나로 실행과 변환을 모두 합니다.
-- `$RPKI_CLIENT`(기본값 `src/rpki-client`)를 `--` 뒤의 인자로 `strace` 아래에서
-  실행합니다. rpki-client의 stdout과 stderr는 평소와 같은 내용으로
-  `<디렉터리>/rpki.out`, `<디렉터리>/rpki.log`에 남습니다.
-- 실행이 끝나면(성공이든 실패든) 추적 결과를 변환해서 `<디렉터리>/trace.log`와,
-  `rpki.log`의 RPLOG 줄과 합쳐 시각 순으로 정렬한 `<디렉터리>/merged.log`를
-  만듭니다. `trace.log`의 마지막 줄은 변환 요약입니다.
-- 그 밖에 `<디렉터리>/st.<pid>`(추적 원본)와 `<디렉터리>/trace.time`(전체 실행
-  시간)이 남습니다.
-- 종료 코드는 rpki-client의 종료 코드입니다. 변환이 실패하거나 `python3`가 없으면
-  경고만 하고 넘어갑니다.
-- 추적 원본을 나중에 다시 변환하려면(예: 변환기를 고친 뒤)
-  `tools/trace/strace2rplog.py --merge <디렉터리>`를 따로 실행하면 됩니다.
+- 결과는 `--strace` 없이 돌릴 때와 같은 두 파일(`run.log`, `rpki.out`)입니다.
+  변환한 줄(`rsync_dns`, `rsync_connect`)이 `run.log`의 시각에 맞는 자리에 끼워져
+  있고, 맨 끝 줄은 변환 요약(`trace_summary`)입니다. 기존 줄의 순서는 바뀌지
+  않습니다.
+- 추적 원본(`st.<pid>`)은 변환이 끝나면 지웁니다. 변환에 실패하거나 `python3`가
+  없으면 원본을 남기고 경고만 합니다. 그때는 문제를 고친 뒤
+  `tools/trace/strace2rplog.py <디렉터리>`로 다시 변환할 수 있습니다.
 
 ### 모든 PP를 돌릴 때
 
@@ -619,7 +643,7 @@ tools/trace/rp-trace.sh <디렉터리> -- <rpki-client 인자>
 ### 줄
 
 모든 줄은 `rsync=`, `id=`, `uri=`로 시작합니다. `uri`는 rsync 명령에 넘긴
-`rsync://` 주소입니다. `rsync`와 `id`는 `rpki.log`에서 `uri`가 같고 시각이 가장
+`rsync://` 주소입니다. `rsync`와 `id`는 `run.log`에서 `uri`가 같고 시각이 가장
 가까운 `rsync_start` 줄에서 가져옵니다(찾지 못하면 `id`는 비고, `rsync`는
 `uri`의 기준 URI). 시각과 문자열 표기는 2절과 같습니다.
 
@@ -649,8 +673,8 @@ RPLOG ... trace: rsync_connect rsync="rsync://rpki.example.net/repo" id=12 uri="
 - `id`는 `uri`와 시각으로 맞춥니다. 같은 `uri`의 rsync가 거의 동시에 두 번 돌면
   뒤바뀔 수 있습니다.
 - 다른 rsync 구현(openrsync)이나 다른 libc는 다른 방식으로 동작할 수 있습니다.
-- **공유**: `trace.log`와 `merged.log`에는 사용자 이름이나 홈 경로가 없지만,
-  `resolver`와 `ip`는 네트워크를 보여 줍니다(9절). 원본 `st.<pid>` 파일에는 전체
+- **공유**: 변환한 줄에는 사용자 이름이나 홈 경로가 없지만, `resolver`와 `ip`는
+  네트워크를 보여 줍니다(9절). 변환에 실패해서 남은 `st.<pid>` 파일에는 전체
   경로가 들어 있으니 공유하지 마세요.
 
 ---
@@ -669,4 +693,4 @@ RPLOG ... trace: rsync_connect rsync="rsync://rpki.example.net/repo" id=12 uri="
 | rsync | `src/rsync.c` |
 | 만료 기준 상수 | `RP_MFT_EXPIRING_S`(4시간), `RP_CERT_EXPIRING_S`(7일) |
 | 길이 한도 | URI 512바이트(`RPLOG_URI_MAX`), 헤더 줄 2048바이트 |
-| strace 래퍼 | `tools/trace/rp-trace.sh`, `tools/trace/strace2rplog.py` |
+| 실행 스크립트 | `tools/rp-run.sh`, 시각 붙이기 `tools/rp-stamp.py`, strace 변환 `tools/trace/strace2rplog.py` |
