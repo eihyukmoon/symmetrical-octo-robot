@@ -6,8 +6,9 @@
 #
 # The rpki-client binary is $RPKI_CLIENT, or src/rpki-client of this
 # source tree. Its stdout goes to <dir>/rpki.out. Its stderr goes through
-# rp-stamp.py to <dir>/run.log: RPLOG lines as they are, every other
-# line with the time it was written in front (the time format of RPLOG).
+# rp-stamp.py to <dir>/run.log: RPLOG lines ("<time> RPLOG <proc>: ...")
+# as they are, every other line with the time it was written in front, in
+# the same format, so that every line starts with its time.
 # The first line of run.log is run_info (rp-stamp.py --run-info): the git
 # describe of this source tree, the rpki-client arguments, the rsync
 # program (-e) and its version. Without python3 there is no run_info

@@ -1,7 +1,10 @@
 #!/usr/bin/env python3
-"""Copy stdin to stdout line by line. A line that starts with "RPLOG " is
-written as it is, any other line gets the time it was read in front, in
-the format of the RPLOG lines:
+"""Copy stdin to stdout line by line. An RPLOG line of rpki-client
+
+  2026-12-09T01:38:10.927021Z RPLOG parent: ...
+
+is written as it is, any other line gets the time it was read in front,
+in the same format:
 
   2026-12-09T01:38:10.927129Z rpki-client: ...
 
@@ -11,7 +14,7 @@ tools/rp-run.sh for the stderr of rpki-client.
 rp-stamp.py --run-info <source tree> <rpki-client arguments> prints the
 run_info line rp-run.sh puts first in run.log:
 
-  RPLOG <time> rp-run: run_info commit="" argv="" rsync_prog=""
+  <time> RPLOG rp-run: run_info commit="" argv="" rsync_prog=""
       rsync_version=""
 
 commit is the git describe of the source tree (unknown without git),
@@ -31,7 +34,7 @@ import time
 sys.dont_write_bytecode = True
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)),
                                 'trace'))
-from strace2rplog import rplog_str  # noqa: E402
+from strace2rplog import RPLOG_LINE, rplog_str  # noqa: E402
 
 # getopt(3) string of rpki-client (src/main.c)
 OPTSTRING = '0Ab:Bcd:e:fH:jmNnop:P:Rs:S:t:vVx'
@@ -130,7 +133,7 @@ def run_info(src, args):
     prog = rsync_prog(args)
     version = first_line([prog, '--version'])
     hs = homes()
-    line = ('RPLOG %srp-run: run_info commit="%s" argv="%s" '
+    line = ('%sRPLOG rp-run: run_info commit="%s" argv="%s" '
             'rsync_prog="%s" rsync_version="%s"\n'
             % (stamp().decode(), rplog_str(commit or 'unknown', 128),
                rplog_str(' '.join(tilde(a, hs) for a in args), 2048),
@@ -145,7 +148,7 @@ def main():
     signal.signal(signal.SIGINT, signal.SIG_IGN)
     inp, out = sys.stdin.buffer, sys.stdout.buffer
     for line in iter(inp.readline, b''):
-        if not line.startswith(b'RPLOG '):
+        if RPLOG_LINE.match(line) is None:
             line = stamp() + line
         out.write(line)
         out.flush()

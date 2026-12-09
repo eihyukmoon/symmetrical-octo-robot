@@ -169,7 +169,7 @@ rp_since_us(uint64_t start)
 }
 
 /*
- * RP measurement: "RPLOG <time>Z <proc>: <event> <fmt>", also without -v.
+ * RP measurement: "<time>Z RPLOG <proc>: <event> <fmt>", also without -v.
  * Built in one buffer and written with one write(2), so that lines of the
  * processes sharing stderr do not interleave; shorter than RPLOG_MAX.
  */
@@ -196,7 +196,7 @@ rplog(const char *proc, const char *event, const char *fmt, ...)
 		strlcpy(tbuf, "1970-01-01T00:00:00", sizeof(tbuf));
 	}
 
-	n = snprintf(buf, max, "RPLOG %s.%06ldZ %s: %s", tbuf,
+	n = snprintf(buf, max, "%s.%06ldZ RPLOG %s: %s", tbuf,
 	    (long)(ts.tv_nsec / 1000), proc, event);
 	if (n < 0)
 		goto out;

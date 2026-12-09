@@ -30,6 +30,11 @@ from collections import defaultdict, OrderedDict
 
 RPLOG_URI_MAX = 512
 
+# Time at the start of a run.log line (rplog() of src/main.c, rp-stamp.py)
+TIME = re.compile(rb'(\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d)\.(\d{6})Z ')
+# An RPLOG line: "<time> RPLOG <proc>: <event> ..."
+RPLOG_LINE = re.compile(TIME.pattern + rb'RPLOG ([^ :]+): ')
+
 # ---------------------------------------------------------------------
 # rplog_str(): vis(3) VIS_SAFE as compat/vis.c, then the escapes of
 # rplog_str() in src/main.c, cut with "..." like it.
@@ -251,15 +256,24 @@ def rsync_starts(d):
         return out
     run_log = path.endswith('run.log')
     for l in open(path, errors='replace'):
-        # run.log: other lines start with a time, RPLOG only at the start
-        i = (0 if l.startswith('RPLOG ') else -1) if run_log else \
-            l.find('RPLOG ')
-        if i < 0 or ' rsync: rsync_start ' not in l:
+        if ' rsync: rsync_start ' not in l:
             continue
-        parts = l[i:].split(' ', 3)
+        if run_log:
+            # run.log: "<time> RPLOG <proc>: ..."
+            if RPLOG_LINE.match(l.encode('utf-8', 'surrogateescape')) \
+                    is None:
+                continue
+            tm, _, _, rest = l.split(' ', 3)
+        else:
+            # rpki.log of rp-trace.sh: "RPLOG <time> <proc>: ...", also
+            # in the middle of a line
+            i = l.find('RPLOG ')
+            if i < 0:
+                continue
+            _, tm, _, rest = l[i:].split(' ', 3)
         f = {k: v[1:-1] if v.startswith('"') else v
-             for k, v in kv.findall(parts[3])}
-        t = datetime.datetime.strptime(parts[1], '%Y-%m-%dT%H:%M:%S.%fZ')
+             for k, v in kv.findall(rest)}
+        t = datetime.datetime.strptime(tm, '%Y-%m-%dT%H:%M:%S.%fZ')
         t = t.replace(tzinfo=datetime.timezone.utc)
         us = int(t.timestamp()) * 1000000 + t.microsecond
         out[f.get('uri')].append([us, f.get('rsync'), f.get('id'), False])
@@ -281,7 +295,7 @@ class Converter:
         self.count = defaultdict(int)
 
     def emit(self, ts, event, fields):
-        self.out.append((ts_us(ts), 'RPLOG %s trace: %s %s'
+        self.out.append((ts_us(ts), '%s RPLOG trace: %s %s'
                          % (ts_iso(ts), event, fields)))
 
     def match_start(self, uri, ts):
@@ -488,7 +502,7 @@ class Converter:
                    c['other_lines']))
         if last:
             t = '%d.%06d' % (last // 1000000, last % 1000000)
-            self.out.append((last, 'RPLOG %s trace: %s' % (ts_iso(t), summ)))
+            self.out.append((last, '%s RPLOG trace: %s' % (ts_iso(t), summ)))
         with open(os.path.join(self.d, 'trace.log'), 'w') as f:
             for _, l in self.out:
                 f.write(l + '\n')
@@ -508,7 +522,8 @@ class Converter:
         k, last = 0, None
         with open(path, 'rb') as f, open(tmp, 'wb') as o:
             for l in f:
-                if l.startswith(b'RPLOG ') and b' trace: ' in l[:60]:
+                m = RPLOG_LINE.match(l)
+                if m is not None and m.group(3) == b'trace':
                     continue        # from an earlier conversion
                 us = line_us(l)
                 if us is None:
@@ -527,12 +542,9 @@ class Converter:
         os.replace(tmp, path)
 
 
-TIME = re.compile(rb'(\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d)\.(\d{6})Z ')
-
-
 def line_us(l):
     """Time of a run.log line in microseconds, None if it has none."""
-    m = TIME.match(l[6:] if l.startswith(b'RPLOG ') else l)
+    m = TIME.match(l)
     if m is None:
         return None
     d = datetime.datetime.strptime(m.group(1).decode(), '%Y-%m-%dT%H:%M:%S')
