@@ -7,10 +7,11 @@ usage: strace2rplog.py <output directory of rp-run.sh>
 Reads <dir>/st.<pid> and <dir>/run.log, writes <dir>/trace.log and puts
 the same lines into run.log: the lines of run.log keep their order, each
 trace line goes before the first line with a later time (after the lines
-with the same time), trace_summary at the end. Trace lines already in
-run.log (an earlier conversion) are replaced, so it can be run again as
-long as the st.* files are there. For a directory of the old rp-trace.sh
-(rpki.log, no run.log) only trace.log is written. Lines:
+with the same time), trace_summary at the end with the time of the line
+before it. Trace lines already in run.log (an earlier conversion) are
+replaced, so it can be run again as long as the st.* files are there.
+For a directory of the old rp-trace.sh (rpki.log, no run.log) only
+trace.log is written. Lines:
 
   rsync_connect rsync= id= uri= ip= port= family= result= dur_us=
                 attempt= candidates= [untried=]
@@ -517,7 +518,8 @@ class Converter:
             return
         trace = [(us, l) for us, l in self.out
                  if ' trace: trace_summary ' not in l]
-        summ = [l for _, l in self.out if ' trace: trace_summary ' in l]
+        summ = [(us, l) for us, l in self.out
+                if ' trace: trace_summary ' in l]
         tmp = path + '.tmp'
         k, last = 0, None
         with open(path, 'rb') as f, open(tmp, 'wb') as o:
@@ -537,7 +539,12 @@ class Converter:
                 o.write(l if l.endswith(b'\n') else l + b'\n')
             for _, t in trace[k:]:
                 o.write(t.encode('utf-8', 'surrogateescape') + b'\n')
-            for t in summ:
+            for us, t in summ:
+                # time of the last line of run.log, or of the last
+                # trace line if that is later: the times stay in order
+                if last is not None and last > us:
+                    t = ts_iso('%d.%06d' % divmod(last, 1000000)) + \
+                        t[t.index(' RPLOG '):]
                 o.write(t.encode('utf-8', 'surrogateescape') + b'\n')
         os.replace(tmp, path)
 
