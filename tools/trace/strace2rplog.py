@@ -1,12 +1,16 @@
 #!/usr/bin/env python3
-"""Turn the strace output of rp-trace.sh into RPLOG lines (proc "trace")
-for the external rsync children of rpki-client.
+"""Turn the strace output of rp-run.sh --strace into RPLOG lines (proc
+"trace") for the external rsync children of rpki-client.
 
-usage: strace2rplog.py [--merge] <output directory of rp-trace.sh>
+usage: strace2rplog.py <output directory of rp-run.sh>
 
-Reads <dir>/st.<pid> and <dir>/rpki.log, writes <dir>/trace.log and with
---merge also <dir>/merged.log (the RPLOG lines of rpki.log and trace.log
-in timestamp order). Lines:
+Reads <dir>/st.<pid> and <dir>/run.log, writes <dir>/trace.log and puts
+the same lines into run.log: the lines of run.log keep their order, each
+trace line goes before the first line with a later time (after the lines
+with the same time), trace_summary at the end. Trace lines already in
+run.log (an earlier conversion) are replaced, so it can be run again as
+long as the st.* files are there. For a directory of the old rp-trace.sh
+(rpki.log, no run.log) only trace.log is written. Lines:
 
   rsync_connect rsync= id= uri= ip= port= family= result= dur_us=
                 attempt= candidates= [untried=]
@@ -14,7 +18,7 @@ in timestamp order). Lines:
                 dur_us=
   trace_summary ... (last line: counts, also printed to stdout)
 
-See LOGFORMAT.md, section 9.
+See LOGFORMAT.md, section 10.
 """
 import datetime
 import errno
@@ -230,15 +234,26 @@ def read_traces(d):
     return procs
 
 
+def log_path(d):
+    """run.log of rp-run.sh, else rpki.log of the old rp-trace.sh."""
+    path = os.path.join(d, 'run.log')
+    if os.path.exists(path):
+        return path
+    return os.path.join(d, 'rpki.log')
+
+
 def rsync_starts(d):
-    """rsync_start lines of rpki.log: uri -> [(ts_us, rsync, id)]."""
+    """rsync_start lines of the log: uri -> [(ts_us, rsync, id)]."""
     out = defaultdict(list)
     kv = re.compile(r'(\w+)=("(?:[^"\\]|\\.)*"|\S*)')
-    path = os.path.join(d, 'rpki.log')
+    path = log_path(d)
     if not os.path.exists(path):
         return out
+    run_log = path.endswith('run.log')
     for l in open(path, errors='replace'):
-        i = l.find('RPLOG ')
+        # run.log: other lines start with a time, RPLOG only at the start
+        i = (0 if l.startswith('RPLOG ') else -1) if run_log else \
+            l.find('RPLOG ')
         if i < 0 or ' rsync: rsync_start ' not in l:
             continue
         parts = l[i:].split(' ', 3)
@@ -481,36 +496,56 @@ class Converter:
         for pid, raw in self.unparsed[:10]:
             print('  unparsed st.%d: %s' % (pid, raw[:200]))
 
-    def merge(self):
-        rows = []
-        path = os.path.join(self.d, 'rpki.log')
-        for l in open(path, errors='surrogateescape'):
-            i = l.find('RPLOG ')
-            if i < 0:
-                continue
-            l = l[i:].rstrip('\n')
-            t = l.split(' ', 2)[1]
-            d = datetime.datetime.strptime(t, '%Y-%m-%dT%H:%M:%S.%fZ')
-            d = d.replace(tzinfo=datetime.timezone.utc)
-            rows.append((int(d.timestamp()) * 1000000 + d.microsecond, 0,
-                         l))
-        rows += [(us, 1, l) for us, l in self.out]
-        rows.sort(key=lambda x: (x[0], x[1]))
-        with open(os.path.join(self.d, 'merged.log'), 'w',
-                  errors='surrogateescape') as f:
-            for _, _, l in rows:
-                f.write(l + '\n')
+    def insert(self):
+        """Put the trace lines into run.log (see the top)."""
+        path = os.path.join(self.d, 'run.log')
+        if not os.path.exists(path):
+            return
+        trace = [(us, l) for us, l in self.out
+                 if ' trace: trace_summary ' not in l]
+        summ = [l for _, l in self.out if ' trace: trace_summary ' in l]
+        tmp = path + '.tmp'
+        k, last = 0, None
+        with open(path, 'rb') as f, open(tmp, 'wb') as o:
+            for l in f:
+                if l.startswith(b'RPLOG ') and b' trace: ' in l[:60]:
+                    continue        # from an earlier conversion
+                us = line_us(l)
+                if us is None:
+                    us = last       # no time: same as the line before
+                last = us
+                while us is not None and k < len(trace) and \
+                        trace[k][0] < us:
+                    o.write(trace[k][1].encode('utf-8', 'surrogateescape')
+                            + b'\n')
+                    k += 1
+                o.write(l if l.endswith(b'\n') else l + b'\n')
+            for _, t in trace[k:]:
+                o.write(t.encode('utf-8', 'surrogateescape') + b'\n')
+            for t in summ:
+                o.write(t.encode('utf-8', 'surrogateescape') + b'\n')
+        os.replace(tmp, path)
+
+
+TIME = re.compile(rb'(\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d)\.(\d{6})Z ')
+
+
+def line_us(l):
+    """Time of a run.log line in microseconds, None if it has none."""
+    m = TIME.match(l[6:] if l.startswith(b'RPLOG ') else l)
+    if m is None:
+        return None
+    d = datetime.datetime.strptime(m.group(1).decode(), '%Y-%m-%dT%H:%M:%S')
+    d = d.replace(tzinfo=datetime.timezone.utc)
+    return int(d.timestamp()) * 1000000 + int(m.group(2))
 
 
 def main(argv):
-    merge = '--merge' in argv
-    args = [a for a in argv if a != '--merge']
-    if len(args) != 1 or not os.path.isdir(args[0]):
-        sys.exit('usage: strace2rplog.py [--merge] <output directory>')
-    c = Converter(args[0])
+    if len(argv) != 1 or not os.path.isdir(argv[0]):
+        sys.exit('usage: strace2rplog.py <output directory>')
+    c = Converter(argv[0])
     c.run()
-    if merge:
-        c.merge()
+    c.insert()
 
 
 if __name__ == '__main__':
