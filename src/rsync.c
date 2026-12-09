@@ -57,6 +57,7 @@ struct rsync {
 	uint64_t		 rp_started; /* exec_rsync() */
 	int			 rp_errfd; /* read end of the child's stderr */
 	size_t			 rp_len; /* bytes in rp_line */
+	int			 rp_mid; /* copied stderr ends without '\n' */
 	char			 rp_line[4096]; /* partial stderr line */
 };
 
@@ -186,10 +187,11 @@ rp_write_all(const char *p, size_t len)
 /*
  * One line of the child's stderr from the line buffer: the raw line is
  * copied to our stderr in one write and then logged, so the RPLOG line
- * always starts a line. nl: the line ended with '\n'. Without it (a
- * line longer than the buffer, or the end of the output) the RPLOG
- * line is written first and the raw bytes follow without a '\n', the
- * rest of the raw line comes with the next piece.
+ * always starts a line. nl: the line ended with '\n', or it is the last
+ * one and ended without (a '\n' is added, so that the next line written
+ * to our stderr does not run on). Without nl (a line longer than the
+ * buffer) the RPLOG line is written first and the raw bytes follow
+ * without a '\n', the rest of the raw line comes with the next piece.
  */
 static void
 rp_err_line(struct rsync *s, int nl)
@@ -211,14 +213,22 @@ rp_err_line(struct rsync *s, int nl)
 		    rplog_str(lbuf, sizeof(lbuf), s->rp_line));
 	}
 	s->rp_len = 0;
+	s->rp_mid = !nl;
 }
 
-/* Close the stderr pipe, a last line without '\n' is logged too. */
+/*
+ * Close the stderr pipe. A last line without '\n' is logged too and gets
+ * one, also when its start was already written as a piece of a long line.
+ */
 static void
 rp_err_close(struct rsync *s)
 {
 	if (s->rp_len > 0)
-		rp_err_line(s, 0);
+		rp_err_line(s, 1);
+	else if (s->rp_mid) {
+		rp_write_all("\n", 1);
+		s->rp_mid = 0;
+	}
 	close(s->rp_errfd);
 	s->rp_errfd = -1;
 }
