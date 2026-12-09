@@ -1823,7 +1823,7 @@ repostats_new_files_inc(struct repo *rp, const char *file)
 }
 
 /* RP measurement: short name of an object type for the RPLOG lines. */
-static const char *
+const char *
 rp_rtype_name(enum rtype type)
 {
 	switch (type) {

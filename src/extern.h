@@ -1082,6 +1082,7 @@ const char	*rplog_str(char *, size_t, const char *);
 #define RPLOG_URI_MAX	512
 const char	*repo_nofetch_reason(void);
 void		 rp_repo_stats(int);
+const char	*rp_rtype_name(enum rtype);
 void		 rp_obj_invalid(const struct repo *, int, enum rtype,
 		    const char *, const char *);
 void		 rp_cert_expiring(const struct repo *, int, time_t,
