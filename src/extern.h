@@ -1095,8 +1095,6 @@ void		 rp_mft_expiring(struct repo *, int, time_t, time_t,
  */
 #define RP_CERT_EXPIRING_S	(7 * 24 * 60 * 60)
 #define RP_MFT_EXPIRING_S	(4 * 60 * 60)
-extern int	 rp_nca_hist_present;
-extern unsigned int rp_nca_hist_entries;
 
 time_t		 get_current_time(void);
 

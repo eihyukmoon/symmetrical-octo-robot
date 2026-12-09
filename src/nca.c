@@ -33,10 +33,6 @@
 
 extern int rrdpon;
 
-/* RP measurement: history file found, entries loaded from it */
-int		rp_nca_hist_present;
-unsigned int	rp_nca_hist_entries;
-
 /*
  * Add a given CA cert into the non-functional CA tree.
  * Return 1 if a synchronization attempt is to be made, 0 otherwise.
@@ -291,7 +287,6 @@ nca_history_load(void)
 			return;
 		err(1, "failed to open %s", NCA_HISTORY);
 	}
-	rp_nca_hist_present = 1;
 
 	while ((linelen = getline(&line, &linesize, f)) != -1) {
 		char *l, *aki, *ski, *loc, *mfturi, *notify,
@@ -386,7 +381,6 @@ nca_history_load(void)
 
 		if (RB_INSERT(nca_hist_tree, &ncas_hist, nca_hist) != NULL)
 			err(1, "ncas_hist_tree corrupted");
-		rp_nca_hist_entries++;
 	}
 
 	if (ferror(f))
@@ -409,7 +403,6 @@ nca_history_load(void)
 	nca_hist_free(nca_hist);
 
 	nca_hist_tree_free();
-	rp_nca_hist_entries = 0;
 }
 
 /*

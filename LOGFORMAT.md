@@ -83,9 +83,10 @@ rpki-client 9.9 fetches broken PPs less often:
 
 So the same command can fetch different PPs **depending on earlier runs**. A
 broken PP can be missing from `repo_try` for hours to a day, with `nca` lines
-instead. Whether a run had a history is in `nca_history` and `nca_entries` of
-`run_start`. For a run that fetches every PP, delete `.nca_history` in a copy of
-the cache. The retry schedule and the `nca` lines are in section 6.3.
+instead. Whether the history affected a run is in its `nca action=defer`,
+`retry` and `recovered` lines. For a run that fetches every PP, delete
+`.nca_history` in a copy of the cache. The retry schedule and the `nca` lines are
+in section 6.3.
 
 ### 1.5 rpki-client's processes
 
@@ -220,9 +221,6 @@ made in.
 | `commit` | Git commit of the source it was built from (`git describe` format), `unknown` if not built from git |
 | `argv` | Command line. The home directory is replaced by `~` (also the original user's home when run with sudo) |
 | `rsync_prog`, `rsync_version` | The rsync program used and its version (first line of `--version`) |
-| `ipv4_route`, `ipv6_route` | 1 if this machine has a route to the IPv4 / IPv6 internet. Only the routing table is checked; nothing is sent |
-| `resolvers` | DNS resolvers in use (`nameserver` lines of `/etc/resolv.conf`, comma separated) |
-| `nca_history`, `nca_entries` | Whether the backoff history file (section 6.3) existed, and how many CAs it held |
 | `timeout`, `repo_timeout`, `deadline_s` | Time limit of the whole run (`-s`), time limit of one repository, seconds until the sync deadline (0 = none) |
 
 **`run_end`**: once, just before the stdout summary. It carries every value of the
@@ -489,8 +487,8 @@ scripts that are not in this repository yet.
   (`--stats`) or outside observation (section 10).
 - **DNS** is only the address list the operating system returns: no queries to
   the resolver, no TTLs, no CNAME chain.
-- **IPv6**: check `ipv6_route` in `run_start`. Without a route, IPv6 addresses fail
-  at once and the next address is tried.
+- **IPv6**: where IPv6 does not work, a `conn_fail` to an IPv6 address fails at
+  once with `err="connect: Network is unreachable"` and the next address is tried.
 - **Time and size**: `wire_bytes` excludes headers and TLS. `dur_us` of a
   repository that joined an already finished fetch is 0.
 - **Numbers are per run.** Never compare `id` or `repo_id` across runs.
@@ -506,8 +504,8 @@ Values that could identify the person or machine that made the log are left out:
 - the user name and home directory (shown as `~` in `argv`);
 - the host name.
 
-The `resolvers` and `ip` fields can show the network the log was made from.
-Check them before sharing.
+The `ip` field can show the network the log was made from.
+Check it before sharing.
 
 Some fields hold whatever the servers sent and may need masking before sharing:
 - `http_hdr` lines with `Set-Cookie` (e.g. Cloudflare `__cf_bm`, load balancer
