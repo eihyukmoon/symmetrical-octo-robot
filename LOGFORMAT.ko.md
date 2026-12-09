@@ -558,9 +558,10 @@ TAL별 통계가 없는 저장소는 `tal=""`로 한 줄이 나옵니다.
 
 ## 10. 선택 도구: strace 래퍼
 
-**평소 측정에는 쓰지 않습니다.** 특정 PP의 rsync 연결 문제(어느 주소에서
-막혔는지)를 진단할 때만 씁니다. rsync를 느리게 만들기 때문에, 이 도구로 돌린
-실행의 시간은 측정값으로 쓰지 마세요.
+**필요할 때만 켜는 도구입니다.** rsync로 넘어간 PP가 어느 주소에 연결했는지,
+어느 주소에서 막혔는지를 알고 싶을 때 씁니다. 평소처럼 모든 PP를 돌려도 되고,
+`-H`로 PP 하나만 볼 수도 있습니다. 조심할 점은 아래 "모든 PP를 돌릴 때"와 "알려진
+한계"에 있습니다.
 
 외부 rsync는 rpki-client가 안을 볼 수 없는 프로그램입니다(8절). `tools/trace/`는
 rpki-client를 `strace(1)` 아래에서 실행해서, rsync가 운영체제에 요청한 일 중
@@ -571,19 +572,37 @@ DNS 질의와 연결 시도를 RPLOG 형식의 줄(프로세스 이름 `trace`)�
 ### 사용법
 
 ```
-tools/trace/rp-trace.sh <디렉터리> -- <rpki-client 인자>
-tools/trace/strace2rplog.py [--merge] <디렉터리>
+tools/trace/rp-trace.sh [--no-convert] <디렉터리> -- <rpki-client 인자>
 ```
 
-- `rp-trace.sh`는 `$RPKI_CLIENT`(기본값 `src/rpki-client`)를 `--` 뒤의 인자로
-  `strace` 아래에서 실행합니다. rpki-client의 stdout과 stderr는 평소와 같은
-  내용으로 `<디렉터리>/rpki.out`, `<디렉터리>/rpki.log`에 남습니다. 추적 결과는
-  `<디렉터리>/st.<pid>`에, 래퍼 전체의 실행 시간은 `<디렉터리>/trace.time`에
-  남습니다.
-- `strace2rplog.py`는 `<디렉터리>/trace.log`를 만듭니다. `--merge`를 주면
-  `rpki.log`의 RPLOG 줄과 `trace.log`를 시각 순으로 합친
-  `<디렉터리>/merged.log`도 만듭니다. 끝에 요약을 출력하고, 같은 요약을
-  `trace.log`의 마지막 줄로도 남깁니다.
+명령 하나로 실행과 변환을 모두 합니다.
+- `$RPKI_CLIENT`(기본값 `src/rpki-client`)를 `--` 뒤의 인자로 `strace` 아래에서
+  실행합니다. rpki-client의 stdout과 stderr는 평소와 같은 내용으로
+  `<디렉터리>/rpki.out`, `<디렉터리>/rpki.log`에 남습니다.
+- 실행이 끝나면(성공이든 실패든) 추적 결과를 변환해서 `<디렉터리>/trace.log`와,
+  `rpki.log`의 RPLOG 줄과 합쳐 시각 순으로 정렬한 `<디렉터리>/merged.log`를
+  만듭니다. `trace.log`의 마지막 줄은 변환 요약입니다.
+- 그 밖에 `<디렉터리>/st.<pid>`(추적 원본)와 `<디렉터리>/trace.time`(전체 실행
+  시간)이 남습니다.
+- 종료 코드는 rpki-client의 종료 코드입니다. 변환이 실패하거나 `python3`가 없으면
+  경고만 하고 넘어갑니다.
+- `--no-convert`를 주면 변환은 하지 않습니다. 추적 원본을 나중에 다시 변환하려면
+  `tools/trace/strace2rplog.py --merge <디렉터리>`를 따로 실행하면 됩니다.
+
+### 모든 PP를 돌릴 때
+
+평소 실행(`-R` 없이)에서 rsync는 RRDP가 실패한 PP에만 쓰이고, 그런 PP는 대개
+연결 단계에서 실패해서 받는 파일이 거의 없습니다. 그래서 strace를 켜고 모든 PP를
+돌려도 실행 전체는 크게 느려지지 않고, rsync로 넘어간 모든 PP의 연결 기록을 한
+번에 얻습니다. 다만 다음을 지키세요.
+- 그 실행의 `rsync_end` `dur_us`는 측정값으로 쓰지 마세요. strace 때문에 늘어납니다.
+  HTTP와 RRDP의 시간은 영향이 작습니다.
+- 큰 PP가 rsync로 넘어가면(예: RRDP snapshot이 실패해서 RIR 저장소 전체를 rsync로
+  받는 경우) 그 rsync는 크게 느려지고, 제한 시간에 걸려 strace 없을 때와 다른
+  결과가 나올 수 있습니다. `repo_try stage=rsync` 뒤의 `rsync_end`가 오래 걸렸는지
+  확인하세요.
+- 측정용으로 연속해서 돌리는 실행은 strace 없이 하고, strace를 켠 실행은 가끔
+  섞어서 쓰는 방식을 권합니다.
 
 ### 사용 예: rsync가 실패하는 PP 하나 진단하기
 
@@ -606,12 +625,8 @@ tools/trace/strace2rplog.py [--merge] <디렉터리>
    tools/trace/rp-trace.sh /tmp/t1 -- -R -H krill.example.net -d /tmp/trace-cache -t ripe.tal /tmp/trace-out
    ```
    출력 디렉터리(`/tmp/t1`)는 실행마다 새로 정하세요. 이전 결과(`st.*`)가 있으면
-   실행하지 않습니다.
-4. **변환합니다.**
-   ```
-   tools/trace/strace2rplog.py --merge /tmp/t1
-   ```
-5. **읽습니다.**
+   실행하지 않습니다. 끝나면 `trace.log`와 `merged.log`까지 만들어져 있습니다.
+4. **읽습니다.**
    ```
    grep 'trace: rsync_' /tmp/t1/trace.log
    ```
@@ -621,7 +636,7 @@ tools/trace/strace2rplog.py [--merge] <디렉터리>
    - 시각 순서로 다른 줄과 함께 보려면 `merged.log`에서 그 PP의 `rsync=` 값으로
      grep하세요. `rsync_start`, `rsync_connect`, `rsync_stderr`, `rsync_end`가
      이어서 보입니다.
-6. **정리합니다.** `st.<pid>` 파일에는 전체 경로가 들어 있으니 공유하지 말고,
+5. **정리합니다.** `st.<pid>` 파일에는 전체 경로가 들어 있으니 공유하지 말고,
    다 봤으면 출력 디렉터리와 캐시 복사본을 지우세요.
 
 ### rsync가 연결하는 방식 (rsync 3.5.2, Linux, glibc에서 확인)

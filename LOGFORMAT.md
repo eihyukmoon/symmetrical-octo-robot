@@ -563,9 +563,10 @@ Mask them in a copy and keep the original log.
 
 ## 10. Optional tool: strace wrapper
 
-**Not for regular measurements.** Use it only to diagnose rsync connection
-problems of a particular PP (which address it got stuck at). It slows rsync down,
-so do not use the times of a run made with this tool as measurements.
+**A tool to turn on when needed.** Use it to see which address a PP that fell
+back to rsync connected to, or got stuck at. You can run all PPs as usual, or one
+PP with `-H`. What to watch out for is under "Running all PPs" and "Known
+limitations" below.
 
 The external rsync is a program rpki-client cannot see into (section 8).
 `tools/trace/` runs rpki-client under `strace(1)` and turns the DNS queries and
@@ -576,18 +577,37 @@ which one did not answer. rpki-client itself is not changed.
 ### Usage
 
 ```
-tools/trace/rp-trace.sh <dir> -- <rpki-client arguments>
-tools/trace/strace2rplog.py [--merge] <dir>
+tools/trace/rp-trace.sh [--no-convert] <dir> -- <rpki-client arguments>
 ```
 
-- `rp-trace.sh` runs `$RPKI_CLIENT` (default `src/rpki-client`) with the arguments
-  after `--` under `strace`. rpki-client's stdout and stderr, with the same content
-  as usual, go to `<dir>/rpki.out` and `<dir>/rpki.log`. The traces go to
-  `<dir>/st.<pid>`, and the wall time of the whole wrapper to `<dir>/trace.time`.
-- `strace2rplog.py` writes `<dir>/trace.log`. With `--merge` it also writes
-  `<dir>/merged.log`, the RPLOG lines of `rpki.log` and `trace.log` in time order.
-  It prints a summary at the end and also writes it as the last line of
-  `trace.log`.
+One command runs and converts:
+- It runs `$RPKI_CLIENT` (default `src/rpki-client`) with the arguments after `--`
+  under `strace`. rpki-client's stdout and stderr, with the same content as usual,
+  go to `<dir>/rpki.out` and `<dir>/rpki.log`.
+- When the run ends (successfully or not), it converts the traces into
+  `<dir>/trace.log` and `<dir>/merged.log` (the RPLOG lines of `rpki.log` and
+  `trace.log` in time order). The last line of `trace.log` is a conversion
+  summary.
+- `<dir>/st.<pid>` (raw traces) and `<dir>/trace.time` (wall time) are also left.
+- The exit code is rpki-client's. If the conversion fails or `python3` is missing,
+  it only warns.
+- `--no-convert` skips the conversion. To convert the raw traces again later, run
+  `tools/trace/strace2rplog.py --merge <dir>` on its own.
+
+### Running all PPs
+
+In a normal run (no `-R`), rsync is used only for PPs whose RRDP failed, and those
+mostly fail at the connect step and fetch hardly any files. So running all PPs
+with strace does not slow the run down much, and it records the connections of
+every PP that fell back to rsync in one go. Keep in mind:
+- Do not use `rsync_end` `dur_us` from such a run as measurements; strace inflates
+  it. HTTP and RRDP times are hardly affected.
+- If a large PP falls back to rsync (e.g. an RRDP snapshot fails and a whole RIR
+  repository is fetched with rsync), that rsync slows down a lot and can hit time
+  limits, giving a different result than without strace. Check whether the
+  `rsync_end` after `repo_try stage=rsync` took long.
+- For a series of measurement runs, run without strace and mix in a strace run now
+  and then.
 
 ### Example: diagnosing one PP where rsync fails
 
@@ -611,12 +631,9 @@ you want to know which address it gets stuck at.
    tools/trace/rp-trace.sh /tmp/t1 -- -R -H krill.example.net -d /tmp/trace-cache -t ripe.tal /tmp/trace-out
    ```
    Use a new output directory (`/tmp/t1`) for each run; the wrapper refuses to run
-   if earlier results (`st.*`) are there.
-4. **Convert.**
-   ```
-   tools/trace/strace2rplog.py --merge /tmp/t1
-   ```
-5. **Read.**
+   if earlier results (`st.*`) are there. When it ends, `trace.log` and
+   `merged.log` are already there.
+4. **Read.**
    ```
    grep 'trace: rsync_' /tmp/t1/trace.log
    ```
@@ -627,7 +644,7 @@ you want to know which address it gets stuck at.
    - To see it in time order with the other lines, grep `merged.log` for the PP's
      `rsync=` value: `rsync_start`, `rsync_connect`, `rsync_stderr` and
      `rsync_end` follow each other.
-6. **Clean up.** The `st.<pid>` files contain full paths; do not share them, and
+5. **Clean up.** The `st.<pid>` files contain full paths; do not share them, and
    delete the output directory and the cache copy when done.
 
 ### How rsync connects (checked with rsync 3.5.2, Linux, glibc)
