@@ -49,16 +49,6 @@
 #include "extern.h"
 #include "version.h"
 
-/* RP measurement: git describe at build time, made by src/Makefile */
-#if defined(__has_include)
-#if __has_include("rp_commit.h")
-#include "rp_commit.h"
-#endif
-#endif
-#ifndef RPKI_BUILD_COMMIT
-#define RPKI_BUILD_COMMIT	"unknown"
-#endif
-
 const char	*tals[TALSZ_MAX];
 const char	*taldescs[TALSZ_MAX];
 unsigned int	 talrepocnt[TALSZ_MAX];
@@ -291,177 +281,19 @@ rplog_str(char *buf, size_t bufsz, const char *s)
 }
 
 /*
- * RP measurement: first line of "<prog> --version" in out (empty if
- * there is none). Returns the exit status, -1 if it could not be run.
- * Nothing is written to stderr. Needs the "proc exec" promises.
- */
-static int
-rp_prog_version(const char *prog, char *out, size_t outsz)
-{
-	char	 buf[512];
-	size_t	 len = 0;
-	ssize_t	 n;
-	pid_t	 pid;
-	int	 p[2], st, rv;
-
-	if (outsz == 0)
-		return -1;
-	out[0] = '\0';
-	if (pipe2(p, O_CLOEXEC) == -1)
-		return -1;
-	if ((pid = fork()) == -1) {
-		close(p[0]);
-		close(p[1]);
-		return -1;
-	}
-	if (pid == 0) {
-		if (dup2(p[1], STDOUT_FILENO) == -1)
-			_exit(127);
-		execlp(prog, prog, "--version", (char *)NULL);
-		_exit(127);
-	}
-	close(p[1]);
-	/* read all of it, keep what fits */
-	for (;;) {
-		n = read(p[0], buf, sizeof(buf));
-		if (n == -1 && errno == EINTR)
-			continue;
-		if (n <= 0)
-			break;
-		if (len < outsz - 1) {
-			if ((size_t)n > outsz - 1 - len)
-				n = outsz - 1 - len;
-			memcpy(out + len, buf, n);
-			len += n;
-		}
-	}
-	close(p[0]);
-	out[len] = '\0';
-	out[strcspn(out, "\n")] = '\0';
-	while ((rv = waitpid(pid, &st, 0)) == -1 && errno == EINTR)
-		;
-	if (rv == -1 || !WIFEXITED(st))
-		return -1;
-	return WEXITSTATUS(st);
-}
-
-/*
- * RP measurement: run_start / run_end of the parent. The environment
- * is looked at right after option parsing, while exec and rpath are
- * still pledged and nothing is unveiled; run_start is logged once
- * the NCA history is loaded, just before the main loop.
+ * RP measurement: run_start / run_end of the parent. run_start is
+ * logged once the NCA history is loaded, just before the main loop.
  */
 static struct {
 	uint64_t	 start;		/* getmonotime_ns() at run_start */
-	char		 rsync_version[256];
-	char		 sudo_home[PATH_MAX];	/* home of SUDO_USER */
 } rp_env;
 
-/* Home directory of SUDO_USER (empty if not run with sudo). */
 static void
-rp_sudo_home(char *out, size_t outsz)
+rp_run_start(time_t start_mono)
 {
-	const char	*user = getenv("SUDO_USER");
-	struct passwd	*pw;
-
-	out[0] = '\0';
-	if (user == NULL || *user == '\0')
-		return;
-	if ((pw = getpwnam(user)) != NULL && pw->pw_dir != NULL)
-		strlcpy(out, pw->pw_dir, outsz);
-	endpwent();
-}
-
-static void
-rp_run_env(const char *rsync_prog)
-{
-	if (rp_prog_version(rsync_prog, rp_env.rsync_version,
-	    sizeof(rp_env.rsync_version)) == -1 ||
-	    rp_env.rsync_version[0] == '\0')
-		strlcpy(rp_env.rsync_version, "unknown",
-		    sizeof(rp_env.rsync_version));
-	rp_sudo_home(rp_env.sudo_home, sizeof(rp_env.sudo_home));
-}
-
-/*
- * Length of the home directory home (without trailing '/') if s starts
- * with it as a whole path element, else 0.
- */
-static size_t
-rp_home_match(const char *s, const char *home)
-{
-	size_t	 hl;
-
-	if (home == NULL)
-		return 0;
-	hl = strlen(home);
-	while (hl > 1 && home[hl - 1] == '/')
-		hl--;
-	if (hl <= 1)
-		return 0;
-	if (strncmp(s, home, hl) == 0 && (s[hl] == '/' || s[hl] == '\0'))
-		return hl;
-	return 0;
-}
-
-/*
- * Append s to out, the home directory part of paths replaced by ~:
- * where a path starts, at the start of s or after '=', ':' or ','.
- * Both $HOME and the home of SUDO_USER are replaced, so that a run
- * with sudo (HOME=/root) does not show the user's home either.
- */
-static void
-rp_tilde_cat(char *out, size_t outsz, const char *s)
-{
-	const char	*home = getenv("HOME"), *s0 = s;
-	size_t		 hl, ol;
-
-	while (*s != '\0') {
-		if (s == s0 || strchr("=:,", s[-1]) != NULL) {
-			if ((hl = rp_home_match(s, home)) == 0)
-				hl = rp_home_match(s, rp_env.sudo_home);
-			if (hl != 0) {
-				strlcat(out, "~", outsz);
-				s += hl;
-				continue;
-			}
-		}
-		ol = strlen(out);
-		if (ol + 1 >= outsz)
-			return;
-		out[ol] = *s++;
-		out[ol + 1] = '\0';
-	}
-}
-
-static void
-rp_run_start(int argc, char **argv, const char *rsync_prog,
-    time_t start_mono)
-{
-	char	 args[1024], prog[RPLOG_URI_MAX];
-	char	 abuf[2048], pbuf[2 * RPLOG_URI_MAX], vbuf[512];
-	char	 cbuf[128];
-	int	 i;
-
-	args[0] = '\0';
-	for (i = 0; i < argc; i++) {
-		if (i > 0)
-			strlcat(args, " ", sizeof(args));
-		rp_tilde_cat(args, sizeof(args), argv[i]);
-	}
-	prog[0] = '\0';
-	rp_tilde_cat(prog, sizeof(prog), rsync_prog);
-
 	rp_env.start = getmonotime_ns();
-	rplog("parent", "run_start", "version=%s commit=\"%s\" argv=\"%s\" "
-	    "rsync_prog=\"%s\" rsync_version=\"%s\" "
-	    "timeout=%d repo_timeout=%d "
-	    "deadline_s=%lld", RPKI_VERSION,
-	    rplog_str(cbuf, sizeof(cbuf), RPKI_BUILD_COMMIT),
-	    rplog_str(abuf, sizeof(abuf), args),
-	    rplog_str(pbuf, sizeof(pbuf), prog),
-	    rplog_str(vbuf, sizeof(vbuf), rp_env.rsync_version),
-	    timeout, repo_timeout,
+	rplog("parent", "run_start", "version=%s timeout=%d repo_timeout=%d "
+	    "deadline_s=%lld", RPKI_VERSION, timeout, repo_timeout,
 	    deadline != 0 ? (long long)(deadline - start_mono) : 0LL);
 }
 
@@ -1456,8 +1288,6 @@ main(int argc, char *argv[])
 	struct timespec	 start_time, now_time;
 	struct validation_data vd = { 0 };
 	struct nonfunc_ca *nca;
-	char		**rp_argv;
-	int		 rp_argc;
 
 	/*
 	 * RP measurement: line buffered stderr, so that a warning goes out
@@ -1589,12 +1419,6 @@ main(int argc, char *argv[])
 		default:
 			goto usage;
 		}
-
-	/* RP measurement: look at the environment while exec is allowed */
-	if (!filemode)
-		rp_run_env(rsync_prog);
-	rp_argc = argc;
-	rp_argv = argv;
 
 	argv += optind;
 	argc -= optind;
@@ -1797,7 +1621,7 @@ main(int argc, char *argv[])
 	nca_history_load();
 
 	if (!filemode)
-		rp_run_start(rp_argc, rp_argv, rsync_prog, start_time.tv_sec);
+		rp_run_start(start_time.tv_sec);
 
 	while (entity_queue > 0 && !killme) {
 		int polltim;
