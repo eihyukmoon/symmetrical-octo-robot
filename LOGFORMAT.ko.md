@@ -105,6 +105,18 @@ rpki-client는 일을 여러 프로세스에 나눠 맡깁니다. RPLOG 줄은 �
 
 ## 2. 실행과 줄 형식
 
+### 빠른 시작
+
+저장소 최상위 디렉터리에서:
+```
+./configure && make                       # src/rpki-client 빌드
+mkdir -p ~/rpki/cache ~/rpki/out
+tools/rp-run.sh ~/rpki/logs/run1 -- -v -t ripe.tal -d ~/rpki/cache ~/rpki/out
+```
+결과는 `~/rpki/logs/run1/run.log`와 `rpki.out`입니다. 로그 디렉터리는 실행마다 새로
+정하세요. 같은 캐시(`-d`)를 계속 쓰면 백오프 이력도 이어지므로(1.4절), 앞선 실행의
+영향을 받지 않는 실행이 필요하면 캐시 복사본에서 `.nca_history`를 지우고 돌리세요.
+
 ### 실행: `tools/rp-run.sh`
 
 rpki-client는 이 스크립트로 실행합니다.

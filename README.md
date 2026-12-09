@@ -1,3 +1,8 @@
+> **RP measurement fork.** This tree is rpki-client 9.9 with RPLOG lines that
+> record how the RP fetches from publication points. Run it with
+> `tools/rp-run.sh`; the log format is in [LOGFORMAT.md](LOGFORMAT.md)
+> ([한국어](LOGFORMAT.ko.md)). The rest of this README is upstream's.
+
 <h1><img src="https://rpki-client.org/images/rpki-client.png"></h1>
 
 [![Build CI](https://github.com/rpki-client/rpki-client-portable/workflows/Build%20CI/badge.svg)](https://github.com/rpki-client/rpki-client-portable/actions?query=workflow%3A%22Build+CI%22)

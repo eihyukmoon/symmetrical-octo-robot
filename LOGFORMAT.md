@@ -105,6 +105,19 @@ name of the process that wrote it.
 
 ## 2. Running and line format
 
+### Quick start
+
+From the top of the repository:
+```
+./configure && make                       # builds src/rpki-client
+mkdir -p ~/rpki/cache ~/rpki/out
+tools/rp-run.sh ~/rpki/logs/run1 -- -v -t ripe.tal -d ~/rpki/cache ~/rpki/out
+```
+The result is `~/rpki/logs/run1/run.log` and `rpki.out`. Use a new log directory
+for each run. Reusing the same cache (`-d`) also carries over the backoff history
+(section 1.4); for a run not affected by earlier ones, delete `.nca_history` in a
+copy of the cache.
+
 ### Running: `tools/rp-run.sh`
 
 Run rpki-client with this script:
