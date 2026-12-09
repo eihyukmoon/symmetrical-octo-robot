@@ -237,6 +237,7 @@ RPLOG 2026-12-05T03:10:01.046437Z rsync: rsync_stderr rsync="rsync://krill.ca-bc
 RRDP로 가져왔는데 바뀐 게 없는 경우(HTTP 304):
 ```
 parent: repo_try    rsync=R repo_id=12 stage=rrdp notify=N rrdp_id=13 channel=new
+rrdp:   rrdp_start  rsync=R id=13 notify=N local_session="..." local_serial=...
 http:   dns_start / dns_ok / conn_ok / tls_ok        (기존 연결을 다시 쓰면 없음)
 http:   http_req    rsync=R id=13 uri=N ip=... reused=0|1
 http:   http_hdr    ... (응답 헤더 한 줄마다 하나)
@@ -249,6 +250,7 @@ parent: repo_end    rsync=R repo_id=12 stage=rrdp result=ok dur_us=...
 RRDP(HTTPS)로 연결하지 못해서 rsync를 시도하고, 그것도 실패해 캐시를 쓰는 경우:
 ```
 parent: repo_try    rsync=R repo_id=12 stage=rrdp notify=N rrdp_id=13 channel=new
+rrdp:   rrdp_start  rsync=R id=13 notify=N local_session="..." local_serial=...
 http:   dns_start   rsync=R id=13 uri=N host=...
 http:   dns_ok      ... addrs=192.0.2.1,2001:db8::1
 http:   conn_fail   ... ip=192.0.2.1 err="Connection timed out"
@@ -417,7 +419,8 @@ CA를 다시 시도)에는 버그가 있어서 실제로는 재시도를 강제�
 
 | 이벤트 | 필드 | 설명 |
 |---|---|---|
-| `rrdp_notif` | `session`, `serial`, `deltas`, `delta_min`, `delta_max`, `local_session`, `local_serial` | 받은 notification의 내용(앞의 5개)과 캐시에 있던 상태(뒤의 2개) |
+| `rrdp_start` | `local_session`, `local_serial` | 가져오기를 시작함. 캐시에 있던 이 저장소의 RRDP 상태. 처음 받는 저장소면 `local_session=""` `local_serial=0` |
+| `rrdp_notif` | `session`, `serial`, `deltas`, `delta_min`, `delta_max` | 받은 notification의 내용 |
 | `rrdp_decide` | `decision`, `reason`, delta라면 `from`, `to`, `count`, `serial_decreased=1` | 무엇을 받을지 정함. serial이 뒤로 갔으면 `serial_decreased=1` |
 | `rrdp_fallback` | `failed_serial`, `err` | 이번 가져오기 안에서 delta가 실패해서, 대신 snapshot을 받기로 함 |
 | `rrdp_end` | `result=ok\|fail`, `serial`, `method`, `err`, `aborted=1` | 가져오기가 끝남. `method`는 마지막으로 한 일(`notification_not_modified`, `snapshot`, `delta` 등). parent가 중간에 취소했으면 `aborted=1` |
@@ -560,6 +563,10 @@ TAL별 통계가 없는 저장소는 `tal=""`로 한 줄이 나옵니다.
   `rrdp`, `rsync`, `http` 줄의 `(rsync, id=X)`와 짝이 맞습니다.
 - `rrdp_end`의 `result`는 그 가져오기를 시작한 저장소의 `repo_end` `result`와
   같습니다(`file_failed=1`인 경우는 예외).
+- `rrdp_start`마다 같은 `id`의 `rrdp_end`가 하나 있습니다. 예외로, parent가
+  시간 초과로 포기한 가져오기는 `rrdp_end` 없이 끝날 수 있습니다. 그 전에 rpki-client가
+  끝나면 rrdp 프로세스가 끝 줄을 찍지 못하기 때문입니다. 이 경우 parent 쪽에는
+  `repo_try stage=cache reason=deadline`이 있습니다.
 - `rsync_queue`마다 `rsync_end`나 `rsync_cancel`이 정확히 하나 있고,
   `rsync_end`의 `result`는 `repo_end stage=rsync`의 `result`와 같습니다.
 - 모든 `repo_stats` 줄을 더한 값은 stdout 요약의 해당 값과 같습니다. 저장소

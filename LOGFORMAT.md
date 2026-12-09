@@ -241,6 +241,7 @@ assigned anew every run.
 Fetched over RRDP, nothing new (HTTP 304):
 ```
 parent: repo_try    rsync=R repo_id=12 stage=rrdp notify=N rrdp_id=13 channel=new
+rrdp:   rrdp_start  rsync=R id=13 notify=N local_session="..." local_serial=...
 http:   dns_start / dns_ok / conn_ok / tls_ok        (absent when a connection is reused)
 http:   http_req    rsync=R id=13 uri=N ip=... reused=0|1
 http:   http_hdr    ... (one per response header line)
@@ -253,6 +254,7 @@ parent: repo_end    rsync=R repo_id=12 stage=rrdp result=ok dur_us=...
 RRDP (HTTPS) cannot connect, rsync is tried and fails too, the cache is used:
 ```
 parent: repo_try    rsync=R repo_id=12 stage=rrdp notify=N rrdp_id=13 channel=new
+rrdp:   rrdp_start  rsync=R id=13 notify=N local_session="..." local_serial=...
 http:   dns_start   rsync=R id=13 uri=N host=...
 http:   dns_ok      ... addrs=192.0.2.1,2001:db8::1
 http:   conn_fail   ... ip=192.0.2.1 err="Connection timed out"
@@ -422,7 +424,8 @@ fetch), `id=` and `notify=`.
 
 | Event | Fields | Notes |
 |---|---|---|
-| `rrdp_notif` | `session`, `serial`, `deltas`, `delta_min`, `delta_max`, `local_session`, `local_serial` | The notification received (first five) and the state in the cache (last two) |
+| `rrdp_start` | `local_session`, `local_serial` | Fetch started. The RRDP state of this repository in the cache; `local_session=""` `local_serial=0` for a repository fetched for the first time |
+| `rrdp_notif` | `session`, `serial`, `deltas`, `delta_min`, `delta_max` | The notification received |
 | `rrdp_decide` | `decision`, `reason`, for deltas `from`, `to`, `count`, `serial_decreased=1` | What to download. `serial_decreased=1` if the serial went backwards |
 | `rrdp_fallback` | `failed_serial`, `err` | A delta failed within this fetch, so the snapshot is downloaded instead |
 | `rrdp_end` | `result=ok\|fail`, `serial`, `method`, `err`, `aborted=1` | Fetch ended. `method` is the last thing done (`notification_not_modified`, `snapshot`, `delta`, ...). `aborted=1` if the parent cancelled it |
@@ -569,6 +572,10 @@ scripts that are not in this repository yet.
   matches the `(rsync, id=X)` lines of `rrdp`, `rsync` and `http`.
 - `rrdp_end result` equals the `repo_end result` of the repository that started
   the fetch (except with `file_failed=1`).
+- Each `rrdp_start` has one `rrdp_end` with the same `id`. The exception is a
+  fetch the parent gave up on after a timeout: if rpki-client ends before it
+  finishes, the rrdp process exits without writing the end line. The parent side
+  then has `repo_try stage=cache reason=deadline`.
 - Each `rsync_queue` has exactly one `rsync_end` or `rsync_cancel`, and
   `rsync_end result` equals `repo_end stage=rsync result`.
 - The sum over all `repo_stats` lines equals the matching value of the stdout
