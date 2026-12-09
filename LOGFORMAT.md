@@ -128,6 +128,19 @@ tools/rp-run.sh [--strace] <dir> -- <rpki-client arguments>
 - If the directory already has `run.log`, `rpki.out` or `st.*`, it stops instead
   of overwriting. Use a new directory for each run.
 - Without `python3`, stderr goes to `run.log` unchanged, without times.
+- The first line of `run.log` is run information written by the script, not by
+  rpki-client, so its process name is `rp-run`:
+  ```
+  RPLOG <time> rp-run: run_info commit="…" argv="…" rsync_prog="…" rsync_version="…"
+  ```
+  | Field | Meaning |
+  |---|---|
+  | `commit` | Git commit of the source tree the script is in (`git describe --always --dirty`), `unknown` if not git. Assumes the binary was built from that tree |
+  | `argv` | The rpki-client arguments after `--`. The home directory is replaced by `~` (also the original user's home when run with sudo) |
+  | `rsync_prog` | The rsync program rpki-client will use (given with `-e`, else `rsync`), home as `~` |
+  | `rsync_version` | First line of that program's `--version`, `unknown` if it fails |
+
+  Without `python3` this line is left out.
 - `--strace` is the optional feature of section 10.
 
 ### Line format
@@ -241,15 +254,13 @@ parent: repo_try  ... stage=cache reason=failed
 
 ### 6.1 Run (parent)
 
-**`run_start`**: once, when the run starts. Records the environment the log was
-made in.
+**`run_start`**: once, when the run starts. Records the run settings only
+rpki-client knows. The commit, the arguments and the rsync version are in the
+`run_info` line of `rp-run.sh` (section 2).
 
 | Field | Meaning |
 |---|---|
 | `version` | rpki-client version |
-| `commit` | Git commit of the source it was built from (`git describe` format), `unknown` if not built from git |
-| `argv` | Command line. The home directory is replaced by `~` (also the original user's home when run with sudo) |
-| `rsync_prog`, `rsync_version` | The rsync program used and its version (first line of `--version`) |
 | `timeout`, `repo_timeout`, `deadline_s` | Time limit of the whole run (`-s`), time limit of one repository, seconds until the sync deadline (0 = none) |
 
 **`run_end`**: once, just before the stdout summary. Fields:
@@ -449,7 +460,7 @@ not try the remaining addresses. It does not print that address either.
 | `fail` | Rejected (parse error, signature or certificate chain error, manifest check failed, CA certificate resources outside its issuer's, ...) |
 | `invalid` | ROA/ASPA/SPL with resources outside its issuer's |
 | `gap` | Manifest number skipped (the manifest itself is used) |
-| `nonfunc` | Non-functional CA (section 6.3), one line per CA |
+| `nonfunc` | Non-functional CA (section 6.3), one line per CA. `file` is the CA's certificate. It does not mean the connection failed: the fetch may have failed, or the fetched manifest may have failed validation. Tell which from the PP's `repo_end` result and the `obj_fail` reason of that CA's manifest |
 | `deferred` | Non-functional CA whose fetch was deferred by the backoff. Also counted in `nonfunc` in the summary |
 
 This line is written by the parent when it counts the object, so it has no
@@ -514,8 +525,6 @@ repository reached from several TALs has one line per TAL.
 - Object counts: every counter of the summary, per repository and TAL.
 - Repository-wide values, repeated on each TAL line: `new_files`, `del_files`,
   `extra_files`, `del_extra_files`, `sync_us`.
-- `mft_min_left_s`: the smallest manifest `left_s` of this repository, -1 if it
-  had none.
 
 A repository with no per-TAL statistics gets one line with `tal=""`.
 
@@ -576,7 +585,7 @@ scripts that are not in this repository yet.
 ## 9. Sharing
 
 Values that could identify the person or machine that made the log are left out:
-- the user name and home directory (shown as `~` in `argv`);
+- the user name and home directory (shown as `~` in `argv` and `rsync_prog` of `run_info`);
 - the host name.
 
 The `ip` field, and the `resolver` field of `rsync_dns` lines made with

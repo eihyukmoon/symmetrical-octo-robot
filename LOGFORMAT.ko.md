@@ -127,6 +127,19 @@ tools/rp-run.sh [--strace] <디렉터리> -- <rpki-client 인자>
 - 디렉터리에 이미 `run.log`, `rpki.out`, `st.*` 중 하나라도 있으면 덮어쓰지 않고
   멈춥니다. 실행마다 새 디렉터리를 쓰세요.
 - `python3`가 없으면 시각을 붙이지 않고 stderr를 그대로 `run.log`에 씁니다.
+- `run.log`의 첫 줄은 스크립트가 남기는 실행 정보입니다. rpki-client가 아니라
+  스크립트가 쓰는 줄이라 프로세스 이름이 `rp-run`입니다.
+  ```
+  RPLOG <시각> rp-run: run_info commit="…" argv="…" rsync_prog="…" rsync_version="…"
+  ```
+  | 필드 | 의미 |
+  |---|---|
+  | `commit` | 스크립트가 있는 소스 트리의 git 커밋(`git describe --always --dirty`). git이 아니면 `unknown`. 실행 파일을 그 트리에서 빌드했다고 가정한 값입니다 |
+  | `argv` | `--` 뒤의 rpki-client 인자. 홈 디렉터리는 `~`로 바뀝니다(sudo로 실행했을 때 원래 사용자의 홈도 포함) |
+  | `rsync_prog` | rpki-client가 쓸 rsync 프로그램(`-e`로 준 것, 없으면 `rsync`). 홈 디렉터리는 `~`로 |
+  | `rsync_version` | 그 프로그램의 `--version` 출력 첫 줄. 실패하면 `unknown` |
+
+  `python3`가 없으면 이 줄은 남기지 않습니다.
 - `--strace`는 10절의 선택 기능입니다.
 
 ### 줄 형식
@@ -238,15 +251,13 @@ parent: repo_try  ... stage=cache reason=failed
 
 ### 6.1 실행 (parent)
 
-**`run_start`**: 실행이 시작될 때 한 번 나옵니다. 이 로그가 어떤 환경에서
-만들어졌는지 기록합니다.
+**`run_start`**: 실행이 시작될 때 한 번 나옵니다. rpki-client만 아는 실행
+설정을 기록합니다. 커밋, 실행 인자, rsync 버전은 `rp-run.sh`의 `run_info` 줄(2절)에
+있습니다.
 
 | 필드 | 의미 |
 |---|---|
 | `version` | rpki-client 버전 |
-| `commit` | 빌드한 소스의 git 커밋(`git describe` 형식). git이 아닌 곳에서 빌드했으면 `unknown` |
-| `argv` | 실행 인자. 홈 디렉터리는 `~`로 바뀝니다(sudo로 실행했을 때 원래 사용자의 홈도 포함) |
-| `rsync_prog`, `rsync_version` | 사용하는 rsync 프로그램과 그 버전(`--version` 출력의 첫 줄) |
 | `timeout`, `repo_timeout`, `deadline_s` | 실행 전체 제한 시간(`-s`), 저장소 하나의 제한 시간, 동기화 마감까지 남은 초(0이면 마감 없음) |
 
 **`run_end`**: stdout 요약을 출력하기 직전에 한 번 나옵니다. 필드는 다음과
@@ -444,7 +455,7 @@ rsync의 `rsync_stderr` 줄은 모두 그 rsync의 `rsync_end`보다 먼저 나�
 | `fail` | 거부됨(해석 실패, 서명이나 인증서 체인 오류, manifest 검사 실패, CA 인증서의 자원이 상위 범위를 벗어남 등) |
 | `invalid` | ROA/ASPA/SPL의 자원이 발급자의 범위를 벗어남 |
 | `gap` | manifest 번호가 건너뜀(manifest 자체는 사용됨) |
-| `nonfunc` | 비기능 CA(6.3절). CA마다 한 줄 |
+| `nonfunc` | 비기능 CA(6.3절), CA마다 한 줄. `file`은 그 CA의 인증서입니다. 연결 실패를 뜻하지 않습니다: 가져오기가 실패했을 수도 있고, 받아 온 manifest가 검증에서 떨어졌을 수도 있습니다. 원인은 같은 PP의 `repo_end` 결과와 그 CA manifest의 `obj_fail` 사유로 판단하세요 |
 | `deferred` | 백오프로 가져오기를 미룬 비기능 CA. 요약 통계에서는 `nonfunc`에도 함께 세어집니다 |
 
 이 줄은 parent가 통계를 셀 때 남기므로 사유가 없습니다. `kind=fail`의 사유는
@@ -507,8 +518,6 @@ TAL에서 도달했으면 TAL마다 한 줄입니다.
 - 객체 수: 요약에 나오는 모든 카운터를 저장소×TAL 단위로.
 - 저장소 단위 값(TAL 줄마다 같은 값이 반복됨): `new_files`, `del_files`,
   `extra_files`, `del_extra_files`, `sync_us`.
-- `mft_min_left_s`: 이 저장소의 manifest 중 가장 작은 `left_s`. manifest가 없었으면
-  -1.
 
 TAL별 통계가 없는 저장소는 `tal=""`로 한 줄이 나옵니다.
 
@@ -568,7 +577,7 @@ TAL별 통계가 없는 저장소는 `tal=""`로 한 줄이 나옵니다.
 ## 9. 공유할 때
 
 로그를 만든 사람이나 기계를 드러낼 수 있는 값은 넣지 않았습니다.
-- 사용자 이름과 홈 디렉터리(`argv`에서 `~`로 표시).
+- 사용자 이름과 홈 디렉터리(`run_info`의 `argv`, `rsync_prog`에서 `~`로 표시).
 - 호스트 이름.
 
 `ip` 필드와 `--strace`로 만든 `rsync_dns` 줄의 `resolver` 필드는 로그를 만든
