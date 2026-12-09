@@ -572,7 +572,7 @@ DNS 질의와 연결 시도를 RPLOG 형식의 줄(프로세스 이름 `trace`)�
 ### 사용법
 
 ```
-tools/trace/rp-trace.sh [--no-convert] <디렉터리> -- <rpki-client 인자>
+tools/trace/rp-trace.sh <디렉터리> -- <rpki-client 인자>
 ```
 
 명령 하나로 실행과 변환을 모두 합니다.
@@ -586,7 +586,7 @@ tools/trace/rp-trace.sh [--no-convert] <디렉터리> -- <rpki-client 인자>
   시간)이 남습니다.
 - 종료 코드는 rpki-client의 종료 코드입니다. 변환이 실패하거나 `python3`가 없으면
   경고만 하고 넘어갑니다.
-- `--no-convert`를 주면 변환은 하지 않습니다. 추적 원본을 나중에 다시 변환하려면
+- 추적 원본을 나중에 다시 변환하려면(예: 변환기를 고친 뒤)
   `tools/trace/strace2rplog.py --merge <디렉터리>`를 따로 실행하면 됩니다.
 
 ### 모든 PP를 돌릴 때

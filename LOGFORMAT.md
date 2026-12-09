@@ -577,7 +577,7 @@ which one did not answer. rpki-client itself is not changed.
 ### Usage
 
 ```
-tools/trace/rp-trace.sh [--no-convert] <dir> -- <rpki-client arguments>
+tools/trace/rp-trace.sh <dir> -- <rpki-client arguments>
 ```
 
 One command runs and converts:
@@ -591,7 +591,7 @@ One command runs and converts:
 - `<dir>/st.<pid>` (raw traces) and `<dir>/trace.time` (wall time) are also left.
 - The exit code is rpki-client's. If the conversion fails or `python3` is missing,
   it only warns.
-- `--no-convert` skips the conversion. To convert the raw traces again later, run
+- To convert the raw traces again later (e.g. after changing the converter), run
   `tools/trace/strace2rplog.py --merge <dir>` on its own.
 
 ### Running all PPs
