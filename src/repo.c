@@ -1855,6 +1855,27 @@ rp_rtype_name(enum rtype type)
 	}
 }
 
+/* RP measurement: size of the rp_repo_prefix() buffer */
+#define RP_PREFIX_MAX	(2 * RPLOG_URI_MAX + 64 + 32)
+
+/*
+ * RP measurement: rsync="" notify="" tal="" at the start of the
+ * obj_invalid, obj_expiring and repo_stats lines; tal is empty for a
+ * talid out of range (-1: repo_stats of a repository without TAL).
+ */
+static const char *
+rp_repo_prefix(char *buf, size_t sz, const struct repo *rp, int talid)
+{
+	char	 pbuf[RPLOG_URI_MAX], nbuf[RPLOG_URI_MAX], tbuf[64];
+
+	snprintf(buf, sz, "rsync=\"%s\" notify=\"%s\" tal=\"%s\"",
+	    rplog_str(pbuf, sizeof(pbuf), rp_pp(rp)),
+	    rplog_str(nbuf, sizeof(nbuf), rp->notifyuri),
+	    rplog_str(tbuf, sizeof(tbuf), talid >= 0 && talid < TALSZ_MAX ?
+	    taldescs[talid] : NULL));
+	return buf;
+}
+
 /*
  * RP measurement: obj_invalid line, written next to the repo_stats
  * counter it explains: kind is fail, invalid, gap, nonfunc or deferred.
@@ -1864,16 +1885,11 @@ void
 rp_obj_invalid(const struct repo *rp, int talid, enum rtype type,
     const char *kind, const char *file)
 {
-	char	 pbuf[RPLOG_URI_MAX], nbuf[RPLOG_URI_MAX], tbuf[64];
-	char	 fbuf[RPLOG_URI_MAX];
+	char	 xbuf[RP_PREFIX_MAX], fbuf[RPLOG_URI_MAX];
 
-	rplog("parent", "obj_invalid", "rsync=\"%s\" notify=\"%s\" "
-	    "tal=\"%s\" type=%s kind=%s file=\"%s\"",
-	    rplog_str(pbuf, sizeof(pbuf), rp_pp(rp)),
-	    rplog_str(nbuf, sizeof(nbuf), rp->notifyuri),
-	    rplog_str(tbuf, sizeof(tbuf), talid >= 0 && talid < TALSZ_MAX ?
-	    taldescs[talid] : NULL), rp_rtype_name(type), kind,
-	    rplog_str(fbuf, sizeof(fbuf), file));
+	rplog("parent", "obj_invalid", "%s type=%s kind=%s file=\"%s\"",
+	    rp_repo_prefix(xbuf, sizeof(xbuf), rp, talid),
+	    rp_rtype_name(type), kind, rplog_str(fbuf, sizeof(fbuf), file));
 }
 
 /* RP measurement: t as UTC ISO 8601 in buf. */
@@ -1897,17 +1913,13 @@ rp_obj_expiring(const struct repo *rp, int talid, enum rtype type,
     const char *field, time_t at, long long left, const char *extra,
     const char *file)
 {
-	char	 pbuf[RPLOG_URI_MAX], nbuf[RPLOG_URI_MAX], tbuf[64];
-	char	 fbuf[RPLOG_URI_MAX], abuf[32];
+	char	 xbuf[RP_PREFIX_MAX], fbuf[RPLOG_URI_MAX], abuf[32];
 
-	rplog("parent", "obj_expiring", "rsync=\"%s\" notify=\"%s\" "
-	    "tal=\"%s\" type=%s field=%s at=%s left_s=%lld%s file=\"%s\"",
-	    rplog_str(pbuf, sizeof(pbuf), rp_pp(rp)),
-	    rplog_str(nbuf, sizeof(nbuf), rp->notifyuri),
-	    rplog_str(tbuf, sizeof(tbuf), talid >= 0 && talid < TALSZ_MAX ?
-	    taldescs[talid] : NULL), rp_rtype_name(type), field,
-	    rp_time_str(abuf, sizeof(abuf), at), left, extra,
-	    rplog_str(fbuf, sizeof(fbuf), file));
+	rplog("parent", "obj_expiring", "%s type=%s field=%s at=%s "
+	    "left_s=%lld%s file=\"%s\"",
+	    rp_repo_prefix(xbuf, sizeof(xbuf), rp, talid),
+	    rp_rtype_name(type), field, rp_time_str(abuf, sizeof(abuf), at),
+	    left, extra, rplog_str(fbuf, sizeof(fbuf), file));
 }
 
 /* obj_expiring for a cert whose notAfter is at most 7 days away. */
@@ -2123,13 +2135,12 @@ struct rp_stats_arg {
 
 static void
 rp_stats_line(const struct repo *rp, const struct repotalstats *t,
-    const char *tal)
+    int talid)
 {
 	const struct repostats *r = &rp->repostats;
-	char	 pbuf[RPLOG_URI_MAX], nbuf[RPLOG_URI_MAX], tbuf[64];
+	char	 xbuf[RP_PREFIX_MAX];
 
-	rplog("parent", "repo_stats", "rsync=\"%s\" notify=\"%s\" "
-	    "tal=\"%s\" repo_id=%u certs=%u certs_invalid=%u "
+	rplog("parent", "repo_stats", "%s repo_id=%u certs=%u certs_invalid=%u "
 	    "certs_nonfunc=%u certs_deferred=%u mfts=%u mfts_fail=%u "
 	    "mfts_gap=%u roas=%u roas_fail=%u roas_invalid=%u aspas=%u "
 	    "aspas_fail=%u aspas_invalid=%u brks=%u crls=%u taks=%u vaps=%u "
@@ -2137,9 +2148,7 @@ rp_stats_line(const struct repo *rp, const struct repotalstats *t,
 	    "vrps_uniqs=%u spls=%u spls_fail=%u spls_invalid=%u vsps=%u "
 	    "vsps_uniqs=%u new_files=%u del_files=%u extra_files=%u "
 	    "del_extra_files=%u sync_us=%llu",
-	    rplog_str(pbuf, sizeof(pbuf), rp_pp(rp)),
-	    rplog_str(nbuf, sizeof(nbuf), rp->notifyuri),
-	    rplog_str(tbuf, sizeof(tbuf), tal), rp->id,
+	    rp_repo_prefix(xbuf, sizeof(xbuf), rp, talid), rp->id,
 	    t->certs, t->certs_fail, t->certs_nonfunc,
 	    t->certs_nonfunc_deferred, t->mfts, t->mfts_fail, t->mfts_gap,
 	    t->roas, t->roas_fail, t->roas_invalid, t->aspas, t->aspas_fail,
@@ -2157,7 +2166,7 @@ rp_stats_tal(const struct repo *rp, const struct repotalstats *t, void *arg)
 {
 	const struct rp_stats_arg *a = arg;
 
-	rp_stats_line(rp, t, taldescs[a->talid]);
+	rp_stats_line(rp, t, a->talid);
 }
 
 static void
@@ -2171,7 +2180,7 @@ rp_stats_notal(const struct repo *rp, const struct repostats *r, void *arg)
 	for (i = 0; i < TALSZ_MAX; i++)
 		if (rp->stats_used[i])
 			return;
-	rp_stats_line(rp, &zero, "");
+	rp_stats_line(rp, &zero, -1);
 }
 
 void
