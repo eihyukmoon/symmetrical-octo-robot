@@ -66,7 +66,28 @@ fetch has already been started, it does not download again: it **joins** that
 fetch and gets its result. An RRDP fetch downloads everything in the
 notification, so the data of the joined repositories comes in with it.
 
-### 1.4 rpki-client's processes
+### 1.4 Non-functional CAs and the backoff
+
+rpki-client 9.9 fetches broken PPs less often:
+
+1. At the end of a run, a CA that has not produced a single valid manifest is
+   treated as a **non-functional CA** and recorded in the file `.nca_history` in
+   the cache directory. The file carries over to the next run.
+2. In the next run, when the RP meets that CA certificate again, it checks this
+   history before registering the repository (section 1.1). If the CA is not yet
+   due for a retry, **the CA is skipped there**: its repository is neither
+   registered nor fetched, and its manifest and the objects below it are not
+   processed in this run. It had no valid manifest anyway, so no VRPs are lost;
+   it is counted as `deferred` at the end of the run.
+3. If a retry produces a valid manifest, the CA is removed from the history.
+
+So the same command can fetch different PPs **depending on earlier runs**. A
+broken PP can be missing from `repo_try` for hours to a day, with `nca` lines
+instead. Whether a run had a history is in `nca_history` and `nca_entries` of
+`run_start`. For a run that fetches every PP, delete `.nca_history` in a copy of
+the cache. The retry schedule and the `nca` lines are in section 6.3.
+
+### 1.5 rpki-client's processes
 
 rpki-client splits its work over several processes. Each RPLOG line carries the
 name of the process that wrote it.
