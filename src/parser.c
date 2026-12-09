@@ -1352,12 +1352,6 @@ proc_parser(int fd, int nthreads)
 	pthread_t	 writer, *workers;
 	int		 error, i;
 
-	/*
-	 * RP measurement: line buffered stderr, so that a warning goes out
-	 * in one write and no RPLOG line of another process lands inside it.
-	 */
-	setvbuf(stderr, NULL, _IOLBF, BUFSIZ);
-
 	/* Only allow access to the cache directory. */
 	if (unveil(".", "r") == -1)
 		err(1, "unveil cachedir");

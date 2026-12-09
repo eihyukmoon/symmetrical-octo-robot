@@ -345,9 +345,7 @@ rrdp_new(unsigned int id, char *local, char *notify, char *ppuri,
 
 	/* RP measurement: the local state this fetch starts from */
 	rp_log(s, "rrdp_start", "local_session=\"%s\" local_serial=%lld",
-	    rplog_str(lbuf, sizeof(lbuf),
-	    state != NULL ? state->session_id : NULL),
-	    state != NULL ? state->serial : 0LL);
+	    rplog_str(lbuf, sizeof(lbuf), state->session_id), state->serial);
 }
 
 static void
@@ -725,12 +723,6 @@ proc_rrdp(int fd)
 	struct rrdp *s, *ns;
 	struct ibuf *b;
 	size_t i;
-
-	/*
-	 * RP measurement: line buffered stderr, so that a warning goes out
-	 * in one write and no RPLOG line of another process lands inside it.
-	 */
-	setvbuf(stderr, NULL, _IOLBF, BUFSIZ);
 
 	if (pledge("stdio recvfd", NULL) == -1)
 		err(1, "pledge");

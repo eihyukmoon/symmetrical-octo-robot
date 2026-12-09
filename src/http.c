@@ -2538,12 +2538,6 @@ proc_http(char *bind_addr, int fd)
 	struct http_request *req, *nr;
 	struct ibuf *b;
 
-	/*
-	 * RP measurement: line buffered stderr, so that a warning goes out
-	 * in one write and no RPLOG line of another process lands inside it.
-	 */
-	setvbuf(stderr, NULL, _IOLBF, BUFSIZ);
-
 	if (pledge("stdio rpath inet dns recvfd", NULL) == -1)
 		err(1, "pledge");
 

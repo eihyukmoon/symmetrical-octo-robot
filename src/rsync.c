@@ -450,12 +450,6 @@ proc_rsync(char *prog, char *bind_addr, int fd)
 	sigset_t		 mask, oldmask;
 	struct rsync		*s, *ns;
 
-	/*
-	 * RP measurement: line buffered stderr, so that a warning goes out
-	 * in one write and no RPLOG line of another process lands inside it.
-	 */
-	setvbuf(stderr, NULL, _IOLBF, BUFSIZ);
-
 	if (pledge("stdio rpath proc exec unveil", NULL) == -1)
 		err(1, "pledge");
 
@@ -543,11 +537,13 @@ proc_rsync(char *prog, char *bind_addr, int fd)
 			}
 		}
 
-		/* RP measurement: stderr pipes of the running children */
+		/*
+		 * RP measurement: stderr pipes of the running children, at
+		 * most nprocs (the pipe is closed when the child is reaped)
+		 */
 		npfd = 1;
 		TAILQ_FOREACH(s, &states, entry) {
-			if (s->rp_errfd == -1 ||
-			    npfd >= sizeof(pfds) / sizeof(pfds[0]))
+			if (s->rp_errfd == -1)
 				continue;
 			pfds[npfd].fd = s->rp_errfd;
 			pfds[npfd].events = POLLIN;
