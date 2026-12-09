@@ -589,6 +589,47 @@ tools/trace/strace2rplog.py [--merge] <dir>
   It prints a summary at the end and also writes it as the last line of
   `trace.log`.
 
+### Example: diagnosing one PP where rsync fails
+
+Say a PP keeps showing `rsync_end ... exit=35` after `repo_try stage=rsync`, and
+you want to know which address it gets stuck at.
+
+1. **Prepare.** Install strace (`sudo apt install strace`) and build rpki-client
+   (`src/rpki-client`).
+2. **Make a copy of the cache.** This run also changes the cache and the backoff
+   history (`.nca_history`), so leave the cache you use for measurements alone. If
+   the PP is deferred by the backoff (`nca action=defer`), delete `.nca_history`
+   in the copy.
+   ```
+   cp -a ~/rpki/cache /tmp/trace-cache
+   rm -f /tmp/trace-cache/.nca_history
+   ```
+3. **Run it for that PP only.** `-H <host>` fetches only that host's PPs, so the
+   run is short. `-R` skips RRDP and goes straight to rsync. Give the other
+   arguments as in a normal run.
+   ```
+   tools/trace/rp-trace.sh /tmp/t1 -- -R -H krill.example.net -d /tmp/trace-cache -t ripe.tal /tmp/trace-out
+   ```
+   Use a new output directory (`/tmp/t1`) for each run; the wrapper refuses to run
+   if earlier results (`st.*`) are there.
+4. **Convert.**
+   ```
+   tools/trace/strace2rplog.py --merge /tmp/t1
+   ```
+5. **Read.**
+   ```
+   grep 'trace: rsync_' /tmp/t1/trace.log
+   ```
+   - `rsync_dns`: which resolver was asked what, and how many addresses came back.
+   - `rsync_connect`: the result per address. `result=timeout untried=1` means it
+     gave up at the first address that did not answer and never tried the other
+     one.
+   - To see it in time order with the other lines, grep `merged.log` for the PP's
+     `rsync=` value: `rsync_start`, `rsync_connect`, `rsync_stderr` and
+     `rsync_end` follow each other.
+6. **Clean up.** The `st.<pid>` files contain full paths; do not share them, and
+   delete the output directory and the cache copy when done.
+
 ### How rsync connects (checked with rsync 3.5.2, Linux, glibc)
 
 1. It looks up the host name: it sends A and AAAA queries to the resolver (port
