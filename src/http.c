@@ -66,7 +66,6 @@
 #include <vis.h>
 #include <zlib.h>
 
-#include <openssl/sha.h>
 #ifndef HAVE_PLEDGE
 #include <openssl/x509.h>
 #endif
@@ -156,8 +155,6 @@ struct http_connection {
 	unsigned int		rp_tried;	/* failed address attempts */
 	unsigned int		rp_fail_tried;	/* tried= for http_fail connect */
 	size_t			rp_wire;	/* body bytes read, before inflate */
-	SHA256_CTX		rp_sha;		/* body as written to outfd */
-	int			rp_sha_on;	/* 2xx response, body hashed */
 };
 
 LIST_HEAD(http_conn_list, http_connection);
@@ -1227,28 +1224,12 @@ http_done(struct http_connection *conn, enum http_result res)
 	if (conn->req) {
 		/* RP measurement: bytes decoded, wire_bytes as read */
 		char pbuf[RPLOG_PREFIX_MAX], tbuf[64];
-		char sha[16 + 2 * SHA256_DIGEST_LENGTH] = "";
 
-		/* sha256 of the body as written to outfd, 2xx only */
-		if (conn->rp_sha_on && res == HTTP_OK) {
-			unsigned char md[SHA256_DIGEST_LENGTH];
-			size_t i;
-
-			SHA256_Final(md, &conn->rp_sha);
-			strlcpy(sha, " sha256=", sizeof(sha));
-			for (i = 0; i < sizeof(md); i++) {
-				char hx[3];
-
-				snprintf(hx, sizeof(hx), "%02x", md[i]);
-				strlcat(sha, hx, sizeof(sha));
-			}
-		}
-		conn->rp_sha_on = 0;
 		rplog("http", "http_done",
-		    "%s status=%d bytes=%zu wire_bytes=%zu%s%s",
+		    "%s status=%d bytes=%zu wire_bytes=%zu%s",
 		    rp_req_prefix(pbuf, sizeof(pbuf), conn->req), conn->status,
 		    conn->totalsz, conn->rp_wire,
-		    rp_times(tbuf, sizeof(tbuf), conn->req), sha);
+		    rp_times(tbuf, sizeof(tbuf), conn->req));
 		http_req_done(conn->req->id, res, conn->last_modified);
 		http_req_free(conn->req);
 		conn->req = NULL;
@@ -2081,10 +2062,6 @@ again:
 
 		conn->totalsz = 0;
 		conn->rp_wire = 0;
-		/* RP measurement: hash the body of a 2xx response */
-		conn->rp_sha_on = http_isok(conn);
-		if (conn->rp_sha_on)
-			SHA256_Init(&conn->rp_sha);
 
 		/* Check status header and decide what to do next */
 		if (http_isok(conn) || http_isredirect(conn)) {
@@ -2376,8 +2353,6 @@ data_write(struct http_connection *conn)
 		return http_failed(conn);
 	}
 
-	if (conn->rp_sha_on)
-		SHA256_Update(&conn->rp_sha, conn->buf, s);
 	conn->totalsz += s;
 	conn->rp_wire += s;	/* RP: not compressed, consumed as is */
 	if (conn->totalsz > MAX_CONTENTLEN) {
@@ -2440,8 +2415,6 @@ data_inflate_write(struct http_connection *conn)
 		return http_failed(conn);
 	}
 
-	if (conn->rp_sha_on)
-		SHA256_Update(&conn->rp_sha, zctx->zbuf, s);
 	conn->totalsz += s;
 	if (conn->totalsz > MAX_CONTENTLEN) {
 		rp_fail(conn, "size", "too much decompressed data offered");
