@@ -711,7 +711,7 @@ with the same `uri` and the closest time (if none is found, `id` is empty and
 |---|---|---|
 | `rsync_connect` | `ip`, `port`, `family` (4 or 6), `result`, `dur_us`, `attempt`, `candidates`, `untried` | One line per address tried, in order. `result`: `ok`, `refused`, `unreachable`, `timeout` (no answer), `aborted` (the parent stopped it first), `unknown`, or another error name. `dur_us`: from the connect request to its result. `attempt`: which address this is. `candidates`: number of addresses found. `untried`: addresses rsync left untried. Only on the last `rsync_connect` line of that rsync, and only when that attempt failed with candidates left (rsync gave up with addresses remaining) |
 | `rsync_dns` | `resolver`, `qname`, `qtype`, `rcode`, `answers`, `dur_us` | One line per query sent to a resolver. `rcode`: `noerror`, `nxdomain`, `servfail`, ..., or `noreply` if no answer was seen. `answers`: number of records in the answer (CNAMEs included). `dur_us`: from query to answer |
-| `trace_summary` | `rsync_procs`, `rsync_connect`, `rsync_dns`, `unparsed`, `no_rsync_start`, `rsync_no_uri`, `dns_tcp`, `dns_unreadable`, `other_lines` | Last line, conversion statistics. `unparsed`: lines that could not be read. `rsync_no_uri`: rsync runs without an `rsync://` URI (e.g. the version check) |
+| `trace_summary` | `rsync_procs`, `rsync_connect`, `rsync_dns`, `unparsed`, `no_rsync_start`, `dns_tcp`, `dns_unreadable`, `other_lines` | Last line, conversion statistics. It is there even when rsync never ran and there are no other trace lines, so a missing one means the conversion did not happen. `unparsed`: lines that could not be read |
 
 Example (two addresses, gave up at the first one that did not answer):
 
