@@ -24,8 +24,6 @@
 #include <sys/time.h>
 #include <sys/tree.h>
 #include <sys/wait.h>
-#include <netinet/in.h>
-#include <arpa/inet.h>
 
 #include <assert.h>
 #include <dirent.h>
@@ -36,7 +34,6 @@
 #include <limits.h>
 #include <poll.h>
 #include <pwd.h>
-#include <resolv.h>
 #include <signal.h>
 #include <stdarg.h>
 #include <stdio.h>
@@ -350,78 +347,15 @@ rp_prog_version(const char *prog, char *out, size_t outsz)
 
 /*
  * RP measurement: run_start / run_end of the parent. The environment
- * is looked at right after option parsing, while exec, inet and rpath
- * are still pledged and nothing is unveiled; run_start is logged once
+ * is looked at right after option parsing, while exec and rpath are
+ * still pledged and nothing is unveiled; run_start is logged once
  * the NCA history is loaded, just before the main loop.
  */
 static struct {
 	uint64_t	 start;		/* getmonotime_ns() at run_start */
 	char		 rsync_version[256];
-	int		 ipv4_route, ipv6_route;
-	char		 resolvers[512];
 	char		 sudo_home[PATH_MAX];	/* home of SUDO_USER */
 } rp_env;
-
-/* 1 if the kernel has a route to addr (UDP connect(2), nothing sent). */
-static int
-rp_route(int af, const char *addr)
-{
-	struct sockaddr_storage	 ss;
-	struct sockaddr_in	*sin = (struct sockaddr_in *)&ss;
-	struct sockaddr_in6	*sin6 = (struct sockaddr_in6 *)&ss;
-	socklen_t		 len;
-	int			 s, ok;
-
-	memset(&ss, 0, sizeof(ss));
-	if (af == AF_INET) {
-		sin->sin_family = AF_INET;
-		sin->sin_port = htons(53);
-		if (inet_pton(AF_INET, addr, &sin->sin_addr) != 1)
-			return 0;
-		len = sizeof(*sin);
-	} else {
-		sin6->sin6_family = AF_INET6;
-		sin6->sin6_port = htons(53);
-		if (inet_pton(AF_INET6, addr, &sin6->sin6_addr) != 1)
-			return 0;
-		len = sizeof(*sin6);
-	}
-	if ((s = socket(af, SOCK_DGRAM, 0)) == -1)
-		return 0;
-	ok = connect(s, (struct sockaddr *)&ss, len) == 0;
-	close(s);
-	return ok;
-}
-
-/* nameserver lines of resolv.conf, comma separated */
-static void
-rp_resolvers(char *out, size_t outsz)
-{
-	FILE	*f;
-	char	*line = NULL, *p, *e;
-	size_t	 linesize = 0;
-
-	out[0] = '\0';
-	if ((f = fopen(_PATH_RESCONF, "r")) == NULL)
-		return;
-	while (getline(&line, &linesize, f) != -1) {
-		p = line + strspn(line, " \t");
-		if (strncmp(p, "nameserver", 10) != 0 ||
-		    (p[10] != ' ' && p[10] != '\t'))
-			continue;
-		p += 10;
-		p += strspn(p, " \t");
-		e = p + strcspn(p, " \t\r\n#;");
-		if (e == p)
-			continue;
-		*e = '\0';
-		if (out[0] != '\0')
-			strlcat(out, ",", outsz);
-		strlcat(out, p, outsz);
-	}
-	free(line);
-	fclose(f);
-}
 
 /* Home directory of SUDO_USER (empty if not run with sudo). */
 static void
@@ -446,9 +380,6 @@ rp_run_env(const char *rsync_prog)
 	    rp_env.rsync_version[0] == '\0')
 		strlcpy(rp_env.rsync_version, "unknown",
 		    sizeof(rp_env.rsync_version));
-	rp_env.ipv4_route = rp_route(AF_INET, "8.8.8.8");
-	rp_env.ipv6_route = rp_route(AF_INET6, "2001:4860:4860::8888");
-	rp_resolvers(rp_env.resolvers, sizeof(rp_env.resolvers));
 	rp_sudo_home(rp_env.sudo_home, sizeof(rp_env.sudo_home));
 }
 
@@ -509,7 +440,7 @@ rp_run_start(int argc, char **argv, const char *rsync_prog,
 {
 	char	 args[1024], prog[RPLOG_URI_MAX];
 	char	 abuf[2048], pbuf[2 * RPLOG_URI_MAX], vbuf[512];
-	char	 rbuf[1024], cbuf[128];
+	char	 cbuf[128];
 	int	 i;
 
 	args[0] = '\0';
@@ -523,56 +454,26 @@ rp_run_start(int argc, char **argv, const char *rsync_prog,
 
 	rp_env.start = getmonotime_ns();
 	rplog("parent", "run_start", "version=%s commit=\"%s\" argv=\"%s\" "
-	    "rsync_prog=\"%s\" rsync_version=\"%s\" ipv4_route=%d "
-	    "ipv6_route=%d resolvers=\"%s\" nca_history=%d nca_entries=%u "
-	    "timeout=%d repo_timeout=%d deadline_s=%lld", RPKI_VERSION,
+	    "rsync_prog=\"%s\" rsync_version=\"%s\" "
+	    "timeout=%d repo_timeout=%d "
+	    "deadline_s=%lld", RPKI_VERSION,
 	    rplog_str(cbuf, sizeof(cbuf), RPKI_BUILD_COMMIT),
 	    rplog_str(abuf, sizeof(abuf), args),
 	    rplog_str(pbuf, sizeof(pbuf), prog),
 	    rplog_str(vbuf, sizeof(vbuf), rp_env.rsync_version),
-	    rp_env.ipv4_route, rp_env.ipv6_route,
-	    rplog_str(rbuf, sizeof(rbuf), rp_env.resolvers),
-	    rp_nca_hist_present, rp_nca_hist_entries, timeout, repo_timeout,
+	    timeout, repo_timeout,
 	    deadline != 0 ? (long long)(deadline - start_mono) : 0LL);
 }
 
-/* run_end: the values of the stdout summary, printed right after it. */
+/* run_end: printed just before the stdout summary. */
 static void
-rp_run_end(const struct stats *st, const struct validation_data *vd,
-    int rc)
+rp_run_end(const struct stats *st, int rc)
 {
-	const struct repotalstats *t = &st->repo_tal_stats;
-	const struct repostats *r = &st->repo_stats;
-	char	 spl[160] = "";
-
-	if (experimental)
-		snprintf(spl, sizeof(spl), " spls=%u spls_fail=%u "
-		    "spls_invalid=%u", t->spls, t->spls_fail,
-		    t->spls_invalid);
-	rplog("parent", "run_end", "processing_s=%lld user_s=%lld "
-	    "system_s=%lld skiplist_entries=%u ccr_mfts_hash=%s "
-	    "ccr_vrps_hash=%s ccr_vaps_hash=%s roas=%u roas_fail=%u "
-	    "roas_invalid=%u aspas=%u aspas_fail=%u aspas_invalid=%u%s "
-	    "brks=%u certs=%u certs_invalid=%u certs_nonfunc=%u "
-	    "certs_deferred=%u tals=%u tals_invalid=%u mfts=%u mfts_fail=%u "
-	    "mfts_gap=%u crls=%u taks=%u repos=%u new_files=%u del_files=%u "
-	    "del_dirs=%u extra_files=%u del_extra_files=%u vrps=%u "
-	    "vrps_uniqs=%u vaps=%u vaps_uniqs=%u vaps_overflowed=%u vsps=%u "
-	    "vsps_uniqs=%u elapsed_us=%llu rc=%d nofetch_reason=%s",
-	    (long long)st->elapsed_time.tv_sec,
-	    (long long)st->user_time.tv_sec,
-	    (long long)st->system_time.tv_sec, st->skiplistentries,
-	    vd->ccr.mfts_hash, vd->ccr.vrps_hash, vd->ccr.vaps_hash,
-	    t->roas, t->roas_fail, t->roas_invalid, t->aspas, t->aspas_fail,
-	    t->aspas_invalid, spl, t->brks, t->certs, t->certs_fail,
-	    t->certs_nonfunc, t->certs_nonfunc_deferred, st->tals,
-	    talsz - st->tals, t->mfts, t->mfts_fail, t->mfts_gap, t->crls,
-	    t->taks, st->repos, r->new_files, r->del_files, r->del_dirs,
-	    r->extra_files, r->del_extra_files, t->vrps, t->vrps_uniqs,
-	    t->vaps, t->vaps_uniqs, t->vaps_overflowed, t->vsps,
-	    t->vsps_uniqs,
+	rplog("parent", "run_end", "elapsed_us=%llu rc=%d nofetch_reason=%s "
+	    "repos=%u vrps_uniqs=%u",
 	    (unsigned long long)((getmonotime_ns() - rp_env.start) / 1000),
-	    rc, repo_nofetch_reason());
+	    rc, repo_nofetch_reason(), st->repos,
+	    st->repo_tal_stats.vrps_uniqs);
 }
 
 /*
@@ -2138,7 +2039,7 @@ main(int argc, char *argv[])
 		rc = 1;
 
 	rp_repo_stats(talsz);
-	rp_run_end(&stats, &vd, rc);
+	rp_run_end(&stats, rc);
 
 	printf("Processing time %lld seconds "
 	    "(%lld seconds user, %lld seconds system)\n",

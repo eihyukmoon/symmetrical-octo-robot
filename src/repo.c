@@ -452,7 +452,7 @@ rp_repo_settled(struct repo *rp, int zero)
 
 	rp_repo_end(rp, rp_pp(rp), rp_stage(rp), ok, zero);
 	if (!ok)
-		rp_repo_try(rp, rp_pp(rp), "cache", "%s", "");
+		rp_repo_try(rp, rp_pp(rp), "cache", " reason=failed");
 }
 
 /*
@@ -465,8 +465,8 @@ repo_done(const void *vp, int ok)
 	struct repo *rp;
 	struct timespec flush_time;
 	const struct rsyncrepo *oldrs;
-	const char *chan;
-	int done;
+	const char *chan, *why;
+	int done, file_failed;
 
 	SLIST_FOREACH(rp, &repos, entry) {
 		if (vp != rp->ta && vp != rp->rsync && vp != rp->rrdp)
@@ -480,8 +480,9 @@ repo_done(const void *vp, int ok)
 		 * back to rsync and the PP is served from the cache.
 		 */
 		done = repo_state(rp) == REPO_DONE;
+		file_failed = done != (ok != 0);
 		rp_repo_end_ff(rp, rp_pp(rp), rp_stage(rp), done, 0,
-		    done != (ok != 0));
+		    file_failed);
 
 		/* for rrdp try to fall back to rsync */
 		if (vp == rp->rrdp && !ok && !nofetch) {
@@ -496,8 +497,21 @@ repo_done(const void *vp, int ok)
 			if (repo_state(rp) == REPO_LOADING)
 				continue;
 			rp_repo_settled(rp, oldrs != NULL);
-		} else if (!done)
-			rp_repo_try(rp, rp_pp(rp), "cache", "%s", "");
+		} else if (!done) {
+			/*
+			 * RP measurement: why the PP is served from the
+			 * cache. A failed RRDP goes here instead of rsync
+			 * only when fetching was stopped.
+			 */
+			if (file_failed)
+				why = "file_failed";
+			else if (vp == rp->rrdp && nofetch)
+				why = repo_nofetch_reason();
+			else
+				why = "failed";
+			rp_repo_try(rp, rp_pp(rp), "cache", " reason=%s",
+			    why);
+		}
 
 		entityq_flush(&rp->queue, rp);
 		clock_gettime(CLOCK_MONOTONIC, &flush_time);
@@ -1809,7 +1823,7 @@ repostats_new_files_inc(struct repo *rp, const char *file)
 }
 
 /* RP measurement: short name of an object type for the RPLOG lines. */
-static const char *
+const char *
 rp_rtype_name(enum rtype type)
 {
 	switch (type) {

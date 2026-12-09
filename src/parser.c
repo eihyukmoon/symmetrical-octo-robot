@@ -197,6 +197,36 @@ parse_filepath(unsigned int repoid, const char *path, const char *file,
 }
 
 /*
+ * RP measurement: why an object failed in the parser. why is one of
+ * load, parse, issuer, x509, resources, mft_time, mft_order, mft_hash,
+ * internal; detail is the error text if there is one. noent: the file
+ * was not there (ENOENT).
+ */
+struct rp_fail {
+	const char	*why;
+	const char	*detail;
+	int		 noent;
+	char		 buf[256];
+};
+
+/* RP measurement: obj_fail, nothing if why is NULL or in filemode. */
+static void
+rp_obj_fail(const struct entity *entp, enum rtype type, const char *file,
+    const char *why, const char *detail)
+{
+	char	 fbuf[RPLOG_URI_MAX], dbuf[512], extra[600] = "";
+
+	if (filemode || why == NULL)
+		return;
+	if (detail != NULL)
+		snprintf(extra, sizeof(extra), " detail=\"%s\"",
+		    rplog_str(dbuf, sizeof(dbuf), detail));
+	rplog("parser", "obj_fail", "repo_id=%u type=%s file=\"%s\" "
+	    "reason=%s%s", entp->repoid, rp_rtype_name(type),
+	    rplog_str(fbuf, sizeof(fbuf), file), why, extra);
+}
+
+/*
  * Parse and validate a ROA.
  * This is standard stuff.
  * Returns the roa on success, NULL on failure.
@@ -210,17 +240,24 @@ proc_parser_roa(char *file, const unsigned char *der, size_t len,
 	struct auth		*a;
 	struct crl		*crl;
 	const char		*errstr;
+	const char		*why = NULL, *detail = NULL;
 
-	if ((roa = roa_parse(&cert, file, entp->talid, der, len)) == NULL)
+	if ((roa = roa_parse(&cert, file, entp->talid, der, len)) == NULL) {
+		why = der == NULL ? "load" : "parse";
 		goto out;
+	}
 
 	a = find_issuer(file, entp->certid, cert->aki, entp->mftaki);
-	if (a == NULL)
+	if (a == NULL) {
+		why = "issuer";
 		goto out;
+	}
 	crl = crl_get(&crls, a);
 
 	if (!valid_x509(file, ctx, cert->x509, a, crl, &errstr)) {
 		warnx("%s: %s", file, errstr);
+		why = "x509";
+		detail = errstr;
 		goto out;
 	}
 
@@ -232,6 +269,7 @@ proc_parser_roa(char *file, const unsigned char *der, size_t len,
 	return roa;
 
  out:
+	rp_obj_fail(entp, RTYPE_ROA, file, why, detail);
 	roa_free(roa);
 	cert_free(cert);
 
@@ -251,17 +289,24 @@ proc_parser_spl(char *file, const unsigned char *der, size_t len,
 	struct auth		*a;
 	struct crl		*crl;
 	const char		*errstr;
+	const char		*why = NULL, *detail = NULL;
 
-	if ((spl = spl_parse(&cert, file, entp->talid, der, len)) == NULL)
+	if ((spl = spl_parse(&cert, file, entp->talid, der, len)) == NULL) {
+		why = der == NULL ? "load" : "parse";
 		goto out;
+	}
 
 	a = find_issuer(file, entp->certid, cert->aki, entp->mftaki);
-	if (a == NULL)
+	if (a == NULL) {
+		why = "issuer";
 		goto out;
+	}
 	crl = crl_get(&crls, a);
 
 	if (!valid_x509(file, ctx, cert->x509, a, crl, &errstr)) {
 		warnx("%s: %s", file, errstr);
+		why = "x509";
+		detail = errstr;
 		goto out;
 	}
 
@@ -273,6 +318,7 @@ proc_parser_spl(char *file, const unsigned char *der, size_t len,
 	return spl;
 
  out:
+	rp_obj_fail(entp, RTYPE_SPL, file, why, detail);
 	spl_free(spl);
 	cert_free(cert);
 
@@ -284,7 +330,7 @@ proc_parser_spl(char *file, const unsigned char *der, size_t len,
  * Return zero on failure, non-zero on success.
  */
 static int
-proc_parser_mft_check(const char *fn, struct mft *p)
+proc_parser_mft_check(const char *fn, struct mft *p, struct rp_fail *rf)
 {
 	const enum location loc[2] = { DIR_TEMP, DIR_VALID };
 	size_t	 i;
@@ -296,12 +342,13 @@ proc_parser_mft_check(const char *fn, struct mft *p)
 
 	for (i = 0; i < p->filesz; i++) {
 		struct mftfile *m = &p->files[i];
-		int try, fd = -1, noent = 0, valid = 0;
+		int try, fd = -1, noent = 0, valid = 0, opened = 0;
 
 		for (try = 0; try < 2 && !valid; try++) {
 			if ((path = parse_filepath(p->repoid, p->path, m->file,
 			    loc[try])) == NULL)
 				continue;
+			opened++;
 			fd = open(path, O_RDONLY);
 			if (fd == -1 && errno == ENOENT)
 				noent++;
@@ -322,6 +369,14 @@ proc_parser_mft_check(const char *fn, struct mft *p)
 			}
 			warnx("%s#%s: bad message digest for %s", fn,
 			    p->seqnum, m->file);
+			/* RP measurement: the first file that failed */
+			if (rf->why == NULL) {
+				rf->why = "mft_hash";
+				snprintf(rf->buf, sizeof(rf->buf), "%s %s",
+				    m->file, noent == opened ? "missing" :
+				    "digest");
+				rf->detail = rf->buf;
+			}
 			rc = 0;
 			continue;
 		}
@@ -391,7 +446,7 @@ parse_load_crl_from_mft(struct entity *entp, struct mft *mft, enum location loc,
 static struct mft *
 proc_parser_mft_pre(struct entity *entp, char *file, struct crl **crl,
     char **crlfile, struct mft *cached_mft, const char **errstr,
-    X509_STORE_CTX *ctx, BN_CTX *bn_ctx)
+    X509_STORE_CTX *ctx, BN_CTX *bn_ctx, struct rp_fail *rf)
 {
 	struct mft	*mft;
 	struct cert	*cert = NULL;
@@ -405,14 +460,29 @@ proc_parser_mft_pre(struct entity *entp, char *file, struct crl **crl,
 	*crlfile = NULL;
 	*errstr = NULL;
 
-	if (file == NULL)
+	if (file == NULL) {
+		rf->why = "load";
 		return NULL;
+	}
 
 	der = load_file(file, &len);
+	/* RP measurement: keep errno of load_file() */
+	if (der == NULL) {
+		int saved_errno = errno;
+
+		rf->noent = saved_errno == ENOENT;
+		strlcpy(rf->buf, strerror(saved_errno), sizeof(rf->buf));
+		errno = saved_errno;
+	}
 	if (der == NULL && errno != ENOENT)
 		warn("parse file %s", file);
 
 	if ((mft = mft_parse(&cert, file, entp->talid, der, len)) == NULL) {
+		if (der == NULL) {
+			rf->why = "load";
+			rf->detail = rf->buf;
+		} else
+			rf->why = "parse";
 		free(der);
 		return NULL;
 	}
@@ -432,10 +502,15 @@ proc_parser_mft_pre(struct entity *entp, char *file, struct crl **crl,
 		*crl = parse_load_crl_from_mft(entp, mft, DIR_VALID, crlfile);
 
 	a = find_issuer(file, entp->certid, mft->aki, NULL);
-	if (a == NULL)
+	if (a == NULL) {
+		rf->why = "issuer";
 		goto err;
-	if (!valid_x509(file, ctx, cert->x509, a, *crl, errstr))
+	}
+	if (!valid_x509(file, ctx, cert->x509, a, *crl, errstr)) {
+		rf->why = "x509";
+		rf->detail = *errstr;
 		goto err;
+	}
 	cert_free(cert);
 	cert = NULL;
 
@@ -448,12 +523,16 @@ proc_parser_mft_pre(struct entity *entp, char *file, struct crl **crl,
 	if (now < mft->thisupdate) {
 		warnx("%s: manifest not yet valid %s", file,
 		    time2str(mft->thisupdate));
+		rf->why = "mft_time";
+		rf->detail = "not yet valid";
 		goto err;
 	}
 	/* check that now is not after until */
 	if (now > mft->nextupdate) {
 		warnx("%s: manifest expired on %s", file,
 		    time2str(mft->nextupdate));
+		rf->why = "mft_time";
+		rf->detail = "expired";
 		goto err;
 	}
 
@@ -470,23 +549,31 @@ proc_parser_mft_pre(struct entity *entp, char *file, struct crl **crl,
 		warnx("%s: unexpected manifest issuance date (want >= %lld, "
 		    "got %lld)", file, (long long)cached_mft->thisupdate,
 		    (long long)mft->thisupdate);
+		rf->why = "mft_order";
+		rf->detail = "issuance date went back";
 		goto err;
 	}
 	if ((seqnum_cmp = mft_compare_seqnum(mft, cached_mft)) < 0) {
 		warnx("%s: unexpected manifest number (want >= #%s, got #%s)",
 		    file, cached_mft->seqnum, mft->seqnum);
+		rf->why = "mft_order";
+		rf->detail = "manifest number went back";
 		goto err;
 	}
 	if (issued_cmp > 0 && seqnum_cmp == 0) {
 		warnx("%s: manifest issued at %lld and %lld with same "
 		    "manifest number #%s", file, (long long)mft->thisupdate,
 		    (long long)cached_mft->thisupdate, cached_mft->seqnum);
+		rf->why = "mft_order";
+		rf->detail = "same number, different issuance date";
 		goto err;
 	}
 	if (issued_cmp == 0 && seqnum_cmp > 0) {
 		warnx("%s: #%s and #%s were issued at same issuance date %lld",
 		    file, mft->seqnum, cached_mft->seqnum,
 		    (long long)mft->thisupdate);
+		rf->why = "mft_order";
+		rf->detail = "same issuance date, different number";
 		goto err;
 	}
 	if (issued_cmp == 0 && seqnum_cmp == 0 && memcmp(mft->mfthash,
@@ -494,6 +581,8 @@ proc_parser_mft_pre(struct entity *entp, char *file, struct crl **crl,
 		warnx("%s: misissuance, issuance date %lld and manifest number "
 		    "#%s were recycled", file, (long long)mft->thisupdate,
 		    mft->seqnum);
+		rf->why = "mft_order";
+		rf->detail = "issuance date and number recycled";
 		goto err;
 	}
 
@@ -529,22 +618,24 @@ proc_parser_mft(struct entity *entp, struct mft **mp, char **crlfile,
 	char		*file, *file1 = NULL, *file2 = NULL;
 	char		*crl1file = NULL, *crl2file = NULL;
 	const char	*err1 = NULL, *err2 = NULL;
+	struct rp_fail	 rf1 = { 0 }, rf2 = { 0 }, *rf;
+	char		 fbuf[RPLOG_URI_MAX], dbuf[512], sbuf[128];
 
 	*mp = NULL;
 	*crlmtime = 0;
 
 	file2 = parse_filepath(entp->repoid, entp->path, entp->file, DIR_VALID);
 	mft2 = proc_parser_mft_pre(entp, file2, &crl2, &crl2file, NULL,
-	    &err2, ctx, bn_ctx);
+	    &err2, ctx, bn_ctx, &rf2);
 
 	if (!noop) {
 		file1 = parse_filepath(entp->repoid, entp->path, entp->file,
 		    DIR_TEMP);
 		mft1 = proc_parser_mft_pre(entp, file1, &crl1, &crl1file, mft2,
-		    &err1, ctx, bn_ctx);
+		    &err1, ctx, bn_ctx, &rf1);
 	}
 
-	if (proc_parser_mft_check(file1, mft1)) {
+	if (proc_parser_mft_check(file1, mft1, &rf1)) {
 		mft_free(mft2);
 		crl_free(crl2);
 		free(crl2file);
@@ -559,7 +650,7 @@ proc_parser_mft(struct entity *entp, struct mft **mp, char **crlfile,
 			warnx("%s: failed fetch, continuing with #%s "
 			    "from cache", file2, mft2->seqnum);
 
-		if (!proc_parser_mft_check(file2, mft2)) {
+		if (!proc_parser_mft_check(file2, mft2, &rf2)) {
 			mft_free(mft2);
 			mft2 = NULL;
 
@@ -569,6 +660,22 @@ proc_parser_mft(struct entity *entp, struct mft **mp, char **crlfile,
 				err2 = "no valid manifest available";
 			if (certid <= CERTID_MAX)
 				warnx("%s: %s", file2, err2);
+
+			/*
+			 * RP measurement: obj_fail with the reason of the
+			 * cached mft, or of the new one if none was cached.
+			 */
+			rf = rf2.noent && rf1.why != NULL ? &rf1 : &rf2;
+			rp_obj_fail(entp, RTYPE_MFT, file2, rf->why,
+			    rf->detail);
+		} else if (!noop && !filemode && file1 != NULL &&
+		    !rf1.noent && rf1.why != NULL) {
+			/* RP measurement: the new mft failed, cache used */
+			rplog("parser", "mft_stale", "repo_id=%u file=\"%s\" "
+			    "cause=%s detail=\"%s\" seqnum=%s", entp->repoid,
+			    rplog_str(fbuf, sizeof(fbuf), file2), rf1.why,
+			    rplog_str(dbuf, sizeof(dbuf), rf1.detail),
+			    rplog_str(sbuf, sizeof(sbuf), mft2->seqnum));
 		}
 
 		mft_free(mft1);
@@ -607,22 +714,30 @@ proc_parser_cert(char *file, const unsigned char *der, size_t len,
 	struct crl	*crl;
 	struct auth	*a;
 	const char	*errstr = NULL;
+	const char	*why = NULL, *detail = NULL;
 
 	/* Extract certificate data. */
 
 	cert = cert_parse_ca_or_brk(file, der, len);
-	if (cert == NULL)
+	if (cert == NULL) {
+		why = der == NULL ? "load" : "parse";
 		goto out;
+	}
 
 	a = find_issuer(file, entp->certid, cert->aki, entp->mftaki);
-	if (a == NULL)
+	if (a == NULL) {
+		why = "issuer";
 		goto out;
+	}
 	crl = crl_get(&crls, a);
 
 	if (!valid_x509(file, ctx, cert->x509, a, crl, &errstr) ||
 	    !valid_cert(file, a, cert)) {
 		if (errstr != NULL)
 			warnx("%s: %s", file, errstr);
+		/* RP measurement: no errstr means valid_cert() failed */
+		why = errstr != NULL ? "x509" : "resources";
+		detail = errstr != NULL ? errstr : "uncovered resource";
 		goto out;
 	}
 
@@ -632,12 +747,17 @@ proc_parser_cert(char *file, const unsigned char *der, size_t len,
 	    DIR_VALID);
 	if (cert->path == NULL) {
 		warnx("%s: failed to create file path", file);
+		why = "internal";
+		detail = "failed to create file path";
 		goto out;
 	}
 
 	if (cert->purpose == CERT_PURPOSE_BGPSEC_ROUTER) {
-		if (!constraints_validate(file, cert))
+		if (!constraints_validate(file, cert)) {
+			why = "resources";
+			detail = "constraints";
 			goto out;
+		}
 	}
 
 	/*
@@ -654,6 +774,7 @@ proc_parser_cert(char *file, const unsigned char *der, size_t len,
 	return cert;
 
  out:
+	rp_obj_fail(entp, RTYPE_CER, file, why, detail);
 	cert_free(cert);
 
 	return NULL;
@@ -712,12 +833,17 @@ proc_parser_root_cert(struct entity *entp, struct cert **out_cert)
 	char			*file1 = NULL, *file2 = NULL;
 	unsigned char		*der = NULL, *spki = entp->data;
 	size_t			 der_len = 0, spkisz = entp->datasz;
-	int			 cmp;
+	int			 cmp, load2 = 0, err2 = 0, load1 = 1;
 
 	*out_cert = NULL;
 
 	file2 = parse_filepath(entp->repoid, entp->path, entp->file, DIR_VALID);
 	der = load_file(file2, &der_len);
+	/* RP measurement: whether a file could not be read */
+	if (der == NULL) {
+		load2 = 1;
+		err2 = errno;
+	}
 	cert2 = cert_parse_ta(file2, der, der_len, spki, spkisz);
 	free(der);
 
@@ -725,6 +851,7 @@ proc_parser_root_cert(struct entity *entp, struct cert **out_cert)
 		file1 = parse_filepath(entp->repoid, entp->path, entp->file,
 		    DIR_TEMP);
 		der = load_file(file1, &der_len);
+		load1 = der == NULL;
 		cert1 = cert_parse_ta(file1, der, der_len, spki, spkisz);
 		free(der);
 	}
@@ -752,7 +879,11 @@ proc_parser_root_cert(struct entity *entp, struct cert **out_cert)
 			if ((cert2->path = strdup(file2)) == NULL)
 				err(1, NULL);
 			auth_insert(file2, &auths, cert2, NULL);
-		}
+		} else if (load2 && load1)
+			rp_obj_fail(entp, RTYPE_CER, file2, "load",
+			    strerror(err2));
+		else
+			rp_obj_fail(entp, RTYPE_CER, file2, "parse", NULL);
 
 		*out_cert = cert2;
 		return file2;
@@ -771,17 +902,24 @@ proc_parser_aspa(char *file, const unsigned char *der, size_t len,
 	struct auth	*a;
 	struct crl	*crl;
 	const char	*errstr;
+	const char	*why = NULL, *detail = NULL;
 
-	if ((aspa = aspa_parse(&cert, file, entp->talid, der, len)) == NULL)
+	if ((aspa = aspa_parse(&cert, file, entp->talid, der, len)) == NULL) {
+		why = der == NULL ? "load" : "parse";
 		goto out;
+	}
 
 	a = find_issuer(file, entp->certid, cert->aki, entp->mftaki);
-	if (a == NULL)
+	if (a == NULL) {
+		why = "issuer";
 		goto out;
+	}
 	crl = crl_get(&crls, a);
 
 	if (!valid_x509(file, ctx, cert->x509, a, crl, &errstr)) {
 		warnx("%s: %s", file, errstr);
+		why = "x509";
+		detail = errstr;
 		goto out;
 	}
 
@@ -793,6 +931,7 @@ proc_parser_aspa(char *file, const unsigned char *der, size_t len,
 	return aspa;
 
  out:
+	rp_obj_fail(entp, RTYPE_ASPA, file, why, detail);
 	aspa_free(aspa);
 	cert_free(cert);
 
@@ -811,23 +950,33 @@ proc_parser_tak(char *file, const unsigned char *der, size_t len,
 	struct crl	*crl;
 	struct auth	*a;
 	const char	*errstr;
+	const char	*why = NULL, *detail = NULL;
 
-	if ((tak = tak_parse(&cert, file, entp->talid, der, len)) == NULL)
+	if ((tak = tak_parse(&cert, file, entp->talid, der, len)) == NULL) {
+		why = der == NULL ? "load" : "parse";
 		goto out;
+	}
 
 	a = find_issuer(file, entp->certid, cert->aki, entp->mftaki);
-	if (a == NULL)
+	if (a == NULL) {
+		why = "issuer";
 		goto out;
+	}
 	crl = crl_get(&crls, a);
 
 	if (!valid_x509(file, ctx, cert->x509, a, crl, &errstr)) {
 		warnx("%s: %s", file, errstr);
+		why = "x509";
+		detail = errstr;
 		goto out;
 	}
 
 	/* TAK EE must be signed by self-signed CA */
-	if (a->issuer != NULL)
+	if (a->issuer != NULL) {
+		why = "issuer";
+		detail = "TAK not issued by a TA";
 		goto out;
+	}
 
 	tak->talid = a->cert->talid;
 
@@ -837,6 +986,7 @@ proc_parser_tak(char *file, const unsigned char *der, size_t len,
 	return tak;
 
  out:
+	rp_obj_fail(entp, RTYPE_TAK, file, why, detail);
 	tak_free(tak);
 	cert_free(cert);
 

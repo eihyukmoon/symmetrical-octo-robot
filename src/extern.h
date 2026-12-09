@@ -1082,6 +1082,7 @@ const char	*rplog_str(char *, size_t, const char *);
 #define RPLOG_URI_MAX	512
 const char	*repo_nofetch_reason(void);
 void		 rp_repo_stats(int);
+const char	*rp_rtype_name(enum rtype);
 void		 rp_obj_invalid(const struct repo *, int, enum rtype,
 		    const char *, const char *);
 void		 rp_cert_expiring(const struct repo *, int, time_t,
@@ -1095,8 +1096,6 @@ void		 rp_mft_expiring(struct repo *, int, time_t, time_t,
  */
 #define RP_CERT_EXPIRING_S	(7 * 24 * 60 * 60)
 #define RP_MFT_EXPIRING_S	(4 * 60 * 60)
-extern int	 rp_nca_hist_present;
-extern unsigned int rp_nca_hist_entries;
 
 time_t		 get_current_time(void);
 
