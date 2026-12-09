@@ -1087,7 +1087,7 @@ void		 rp_obj_invalid(const struct repo *, int, enum rtype,
 		    const char *, const char *);
 void		 rp_cert_expiring(const struct repo *, int, time_t,
 		    const char *);
-void		 rp_mft_expiring(struct repo *, int, time_t, time_t,
+void		 rp_mft_expiring(const struct repo *, int, time_t, time_t,
 		    const char *);
 /*
  * RP measurement: obj_expiring for a cert with at most RP_CERT_EXPIRING_S

@@ -128,9 +128,6 @@ struct repo {
 	time_t			 alarm;		/* sync timeout */
 	int			 talid;
 	int			 stats_used[TALSZ_MAX];
-	/* RP measurement: smallest mft left_s per TAL, if rp_mft_seen */
-	long long		 rp_mft_min_left[TALSZ_MAX];
-	int			 rp_mft_seen[TALSZ_MAX];
 	unsigned int		 id;		/* identifier */
 	uint64_t		 rp_stage_start; /* RP: last repo_try, ns */
 };
@@ -1930,11 +1927,10 @@ rp_cert_expiring(const struct repo *rp, int talid, time_t notafter,
 /*
  * obj_expiring for a mft with at most RP_MFT_EXPIRING_S seconds left
  * until nextUpdate; the line also has the share of the validity
- * (nextUpdate - thisUpdate) that is left. Also keeps the smallest left_s
- * per TAL for repo_stats.
+ * (nextUpdate - thisUpdate) that is left.
  */
 void
-rp_mft_expiring(struct repo *rp, int talid, time_t thisupdate,
+rp_mft_expiring(const struct repo *rp, int talid, time_t thisupdate,
     time_t nextupdate, const char *file)
 {
 	char		 extra[128], ubuf[32];
@@ -1942,12 +1938,6 @@ rp_mft_expiring(struct repo *rp, int talid, time_t thisupdate,
 	double		 ratio;
 
 	left = (long long)nextupdate - (long long)get_current_time();
-	if (talid >= 0 && talid < TALSZ_MAX) {
-		if (!rp->rp_mft_seen[talid] ||
-		    left < rp->rp_mft_min_left[talid])
-			rp->rp_mft_min_left[talid] = left;
-		rp->rp_mft_seen[talid] = 1;
-	}
 	if (left > RP_MFT_EXPIRING_S)
 		return;
 	validity = (long long)nextupdate - (long long)thisupdate;
@@ -2133,12 +2123,8 @@ struct rp_stats_arg {
 
 static void
 rp_stats_line(const struct repo *rp, const struct repotalstats *t,
-    int talid, const char *tal)
+    const char *tal)
 {
-	long long	 mft_min = -1;
-
-	if (talid >= 0 && talid < TALSZ_MAX && rp->rp_mft_seen[talid])
-		mft_min = rp->rp_mft_min_left[talid];
 	const struct repostats *r = &rp->repostats;
 	char	 pbuf[RPLOG_URI_MAX], nbuf[RPLOG_URI_MAX], tbuf[64];
 
@@ -2150,7 +2136,7 @@ rp_stats_line(const struct repo *rp, const struct repotalstats *t,
 	    "vaps_uniqs=%u vaps_pas=%u vaps_overflowed=%u vrps=%u "
 	    "vrps_uniqs=%u spls=%u spls_fail=%u spls_invalid=%u vsps=%u "
 	    "vsps_uniqs=%u new_files=%u del_files=%u extra_files=%u "
-	    "del_extra_files=%u sync_us=%llu mft_min_left_s=%lld",
+	    "del_extra_files=%u sync_us=%llu",
 	    rplog_str(pbuf, sizeof(pbuf), rp_pp(rp)),
 	    rplog_str(nbuf, sizeof(nbuf), rp->notifyuri),
 	    rplog_str(tbuf, sizeof(tbuf), tal), rp->id,
@@ -2163,7 +2149,7 @@ rp_stats_line(const struct repo *rp, const struct repotalstats *t,
 	    t->vsps_uniqs, r->new_files, r->del_files, r->extra_files,
 	    r->del_extra_files,
 	    (unsigned long long)r->sync_time.tv_sec * 1000000 +
-	    r->sync_time.tv_nsec / 1000, mft_min);
+	    r->sync_time.tv_nsec / 1000);
 }
 
 static void
@@ -2171,7 +2157,7 @@ rp_stats_tal(const struct repo *rp, const struct repotalstats *t, void *arg)
 {
 	const struct rp_stats_arg *a = arg;
 
-	rp_stats_line(rp, t, a->talid, taldescs[a->talid]);
+	rp_stats_line(rp, t, taldescs[a->talid]);
 }
 
 static void
@@ -2185,7 +2171,7 @@ rp_stats_notal(const struct repo *rp, const struct repostats *r, void *arg)
 	for (i = 0; i < TALSZ_MAX; i++)
 		if (rp->stats_used[i])
 			return;
-	rp_stats_line(rp, &zero, -1, "");
+	rp_stats_line(rp, &zero, "");
 }
 
 void
