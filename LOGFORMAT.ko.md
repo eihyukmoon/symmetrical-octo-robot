@@ -380,7 +380,7 @@ CA를 다시 시도)에는 버그가 있어서 실제로는 재시도를 강제�
 | `tls_ok` / `tls_fail` | `ip`, `dur_us`, `err` | TLS 연결 결과. TLS가 실패하면 다음 주소로 **넘어가지 않습니다** |
 | `http_req` | `ip`, `reused=0\|1` | 요청을 보냄. `reused=1`은 이전 요청에 쓰던 연결을 다시 쓴 것이라, 앞에 DNS, 연결, TLS 줄이 없습니다 |
 | `http_hdr` | `line`, `truncated=1` | 응답의 상태 줄과 헤더 줄마다 하나. 3xx, 304를 포함한 모든 응답. 2048바이트에서 자릅니다 |
-| `http_done` | `status`, `bytes`, `wire_bytes`, `total_us`, `xfer_us`, `sha256`(2xx만), `location`(3xx만) | 응답을 다 받음. `total_us`는 요청이 대기열을 떠난 때부터, `xfer_us`는 `http_req`부터 잽니다 |
+| `http_done` | `status`, `bytes`, `wire_bytes`, `total_us`, `xfer_us`, `location`(3xx만) | 응답을 다 받음. `total_us`는 요청이 대기열을 떠난 때부터, `xfer_us`는 `http_req`부터 잽니다 |
 | `http_fail` | `stage`, `tried`, `err`, `total_us`, `xfer_us` | 요청 실패. 아래 참고 |
 
 `http_fail`의 `stage`는 어느 단계에서 실패했는지입니다: `dns`, `connect`, `tls`,

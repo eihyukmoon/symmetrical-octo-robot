@@ -384,7 +384,7 @@ Every line starts with `rsync=`, `id=` (the fetch that sent the request) and
 | `tls_ok` / `tls_fail` | `ip`, `dur_us`, `err` | TLS result. After a TLS failure the next address is **not** tried |
 | `http_req` | `ip`, `reused=0\|1` | Request sent. `reused=1` means a connection from an earlier request was reused, so there are no DNS, connect or TLS lines before it |
 | `http_hdr` | `line`, `truncated=1` | One per status line and header line of every response, including 3xx and 304. Cut at 2048 bytes |
-| `http_done` | `status`, `bytes`, `wire_bytes`, `total_us`, `xfer_us`, `sha256` (2xx only), `location` (3xx only) | Response received. `total_us` counts from when the request left the queue, `xfer_us` from `http_req` |
+| `http_done` | `status`, `bytes`, `wire_bytes`, `total_us`, `xfer_us`, `location` (3xx only) | Response received. `total_us` counts from when the request left the queue, `xfer_us` from `http_req` |
 | `http_fail` | `stage`, `tried`, `err`, `total_us`, `xfer_us` | Request failed, see below |
 
 The `stage` of `http_fail` says where it failed: `dns`, `connect`, `tls`,
