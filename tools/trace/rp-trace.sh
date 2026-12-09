@@ -4,7 +4,7 @@
 # rsync children need for strace2rplog.py: process creation, sockets,
 # connect(2) and its result, DNS queries and answers.
 #
-# usage: rp-trace.sh [--no-convert] <output directory> -- <rpki-client arguments>
+# usage: rp-trace.sh <output directory> -- <rpki-client arguments>
 #
 # The rpki-client binary is $RPKI_CLIENT, or src/rpki-client of this
 # source tree. Its stdout and stderr go to <dir>/rpki.out and
@@ -13,22 +13,16 @@
 #
 # When rpki-client has ended (whatever its exit code), strace2rplog.py
 # of this directory is run with --merge and writes <dir>/trace.log and
-# <dir>/merged.log; --no-convert skips that. Without python3 or if the
-# conversion fails there is only a warning. The exit code is always the
-# one of rpki-client.
+# <dir>/merged.log. Without python3 or if the conversion fails there is
+# only a warning. The exit code is always the one of rpki-client.
 
 set -u
 
 usage() {
-	echo "usage: $0 [--no-convert] <output directory> -- <rpki-client arguments>" >&2
+	echo "usage: $0 <output directory> -- <rpki-client arguments>" >&2
 	exit 2
 }
 
-convert=1
-if [ $# -ge 1 ] && [ "$1" = "--no-convert" ]; then
-	convert=0
-	shift
-fi
 [ $# -ge 2 ] || usage
 out=$1
 shift
@@ -66,11 +60,9 @@ elapsed=$(echo "$start $end" | awk '{ printf "%.3f", $2 - $1 }')
 printf 'elapsed_s=%s rc=%d\n' "$elapsed" "$rc" >"$out/trace.time"
 echo "rp-trace: rc=$rc elapsed_s=$elapsed, output in $out" >&2
 
-if [ $convert -eq 1 ]; then
-	if ! command -v python3 >/dev/null; then
-		echo "$0: warning: python3 not found, trace.log not made" >&2
-	elif ! python3 "$here/strace2rplog.py" --merge "$out"; then
-		echo "$0: warning: strace2rplog.py failed" >&2
-	fi
+if ! command -v python3 >/dev/null; then
+	echo "$0: warning: python3 not found, trace.log not made" >&2
+elif ! python3 "$here/strace2rplog.py" --merge "$out"; then
+	echo "$0: warning: strace2rplog.py failed" >&2
 fi
 exit $rc
