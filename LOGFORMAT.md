@@ -290,7 +290,7 @@ and `attempts=1`. `forced=1` is added with `-N`.
 | `skiplist` / `not_shortlisted` | Not fetched because of the `-S` / `-H` option |
 | `defer` | In backoff, not fetched this run. **So this PP has no `repo_try` at all** |
 | `retry` | In backoff, but retried this run |
-| `recovered` | Was in backoff, has a valid manifest again |
+| `recovered` | Was in backoff, was retried this run and now has a valid manifest; removed from the history. Always follows a retry in the same run |
 | `first` | Became non-functional this run (logged at the end of the run) |
 
 Whether a CA is retried is decided per CA:

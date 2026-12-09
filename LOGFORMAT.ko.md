@@ -289,7 +289,7 @@ parent: repo_try  ... stage=cache reason=failed
 | `skiplist` / `not_shortlisted` | `-S` / `-H` 옵션 때문에 가져오지 않음 |
 | `defer` | 백오프 중이라 이번에는 가져오지 않음. **그래서 이 PP는 `repo_try`가 아예 없습니다** |
 | `retry` | 백오프 중이지만 이번 실행에서 다시 시도함 |
-| `recovered` | 백오프 중이었는데 다시 유효한 manifest가 생김 |
+| `recovered` | 백오프 중이었다가 이번 실행에서 다시 시도했는데, 유효한 manifest가 생김. 이력에서 지워짐. 항상 같은 실행의 retry 뒤에 나옴 |
 | `first` | 이번 실행에서 처음 비기능이 됨(실행 끝에 기록) |
 
 다시 시도할지는 CA마다 다음과 같이 정합니다.
