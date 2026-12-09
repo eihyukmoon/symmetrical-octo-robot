@@ -99,7 +99,7 @@ rpki-client는 일을 여러 프로세스에 나눠 맡깁니다. RPLOG 줄은 �
 | `http` | 모든 HTTPS 요청(RRDP 파일, https TA) |
 | `rrdp` | RRDP 파일을 해석하고, snapshot과 delta 중 무엇을 받을지 정함 |
 | `rsync` | 외부 rsync 프로그램을 실행 |
-| parser | 객체 검증. RPLOG를 쓰지 않음(결과는 `parent`가 기록) |
+| `parser` | 객체 검증. 실패한 객체와 대체된 manifest를 기록(`obj_fail`, `mft_stale`). 통계와 PP 정보는 `parent`가 기록 |
 
 ---
 
@@ -286,14 +286,15 @@ parent: repo_try  ... stage=cache reason=failed
 
 | `action` | 의미 |
 |---|---|
-| `skiplist` / `not_shortlisted` | `-S` / `-H` 옵션 때문에 가져오지 않음 |
+| `skiplist` / `not_shortlisted` | 백오프와 무관합니다. `-S`(제외할 호스트 목록) / `-H`(이 호스트만 가져오기) 옵션 때문에 그 CA를 건너뜀. 이 PP도 `repo_try`가 없습니다 |
 | `defer` | 백오프 중이라 이번에는 가져오지 않음. **그래서 이 PP는 `repo_try`가 아예 없습니다** |
 | `retry` | 백오프 중이지만 이번 실행에서 다시 시도함 |
 | `recovered` | 백오프 중이었다가 이번 실행에서 다시 시도했는데, 유효한 manifest가 생김. 이력에서 지워짐. 항상 같은 실행의 retry 뒤에 나옴 |
 | `first` | 이번 실행에서 처음 비기능이 됨(실행 끝에 기록) |
 
 다시 시도할지는 CA마다 다음과 같이 정합니다.
-- 처음 3번은 연달아 시도합니다.
+- 실패가 3번 쌓일 때까지는, rpki-client를 실행할 때마다 다시 가져옵니다. 한 실행
+  안에서 여러 번 접속하는 것이 아니라 실행마다 한 번씩이고, `attempts`가 그 횟수입니다.
 - 비기능이 된 지 24시간 안에는, 마지막 시도 후 90분이 지났으면 다시 시도합니다.
 - 그 뒤로는 실행마다 50% 확률로 미루고, 미루지 않더라도 마지막 시도 후 하루가
   넘었을 때만 다시 시도합니다.
@@ -306,6 +307,10 @@ parent: repo_try  ... stage=cache reason=failed
 실행에서 다시 시도됩니다. 비기능 CA가 여럿인 PP는 그중 하나만 차례가 되어도
 함께 시도되므로 더 자주 시도되고, 하루 조건을 채우지 않은 CA에도
 `nca action=retry`가 찍힐 수 있습니다.
+
+`recovered` 줄의 시각과 `since`의 차이는 그 CA가 비기능이었던 기간입니다. 다만
+백오프 때문에 RP가 매번 확인하지는 않으므로, 실제로 고쳐진 시각보다 늦게 알아챈
+값입니다. 고장 기간의 상한으로 읽으세요.
 
 그래서 고장 난 PP가 몇 시간에서 하루 동안 `repo_try`에서 사라질 수 있습니다.
 그럴 때는 그 PP의 `nca action=defer` 줄을 보세요. 참고로 9.9의 `-N`(모든 비기능
@@ -401,7 +406,7 @@ rsync의 `rsync_stderr` 줄은 모두 그 rsync의 `rsync_end`보다 먼저 나�
 `exit=35`일 때 rsync는 처음으로 응답이 없던 주소에서 포기하고, 남은 주소는
 시도하지 않습니다. 그 주소도 출력하지 않습니다.
 
-### 6.7 객체 (parent)
+### 6.7 객체 (parent, parser)
 
 **`obj_invalid`**: 검증에서 걸린 객체마다 한 줄입니다. 필드는 `rsync`, `notify`,
 `tal`, `type`(`cer`, `mft`, `crl`, `roa`, `aspa`, `spl`, `tak` 등), `kind`,
@@ -415,11 +420,41 @@ rsync의 `rsync_stderr` 줄은 모두 그 rsync의 `rsync_end`보다 먼저 나�
 | `nonfunc` | 비기능 CA(6.3절). CA마다 한 줄 |
 | `deferred` | 백오프로 가져오기를 미룬 비기능 CA. 요약 통계에서는 `nonfunc`에도 함께 세어집니다 |
 
-검증은 parser가 하고 parser는 사유를 넘기지 않으므로, 줄에 사유는 없습니다. 대신
-parser가 stderr에 쓰는 원래 경고에 같은 파일 경로가 들어 있으니, `file`로 이어
-붙이면 사유를 얻을 수 있습니다. 시험해 보니 `fail`과 `gap` 줄은 100%
-이어졌습니다. 이번 실행에서 처음 비기능이 된 CA의 `nonfunc` 줄과 `deferred` 줄은
-원래 출력에 경고가 없습니다.
+이 줄은 parent가 통계를 셀 때 남기므로 사유가 없습니다. `kind=fail`의 사유는
+parser가 같은 객체에 대해 남기는 `obj_fail` 줄(아래)에 있습니다. `nonfunc`와
+`deferred`는 사유가 각각 "유효한 manifest가 없음", "백오프로 미룸"으로 정해져
+있습니다.
+
+**`obj_fail`** (parser): parser가 객체를 처리하다 실패했을 때, 그 자리에서 사유와
+함께 남기는 줄입니다. 필드는 `repo_id`, `type`, `file`, `reason`, `detail`(오류
+문구, 있을 때만)입니다. parser는 PP 주소와 TAL 이름을 모르므로, `repo_id`로 같은
+실행의 `repo_try`나 `repo_stats`와 이어서 찾으세요.
+
+| `reason` | 의미 | `detail` |
+|---|---|---|
+| `load` | 파일을 읽지 못함(없음 포함) | 읽기 오류 문구 |
+| `parse` | 형식이 잘못됨(구문, 프로파일 위반) | 없음. 세부는 원래 경고에 |
+| `issuer` | 상위 인증서를 찾지 못함 | 없음 |
+| `x509` | 서명, 인증서 체인, CRL, 유효기간 검증 실패 | 검증 오류 문구(예: `certificate has expired`, `CRL has expired`) |
+| `resources` | CA 인증서의 자원이 상위 범위를 벗어남, BGPsec 키 제약 위반 | 없음 |
+| `mft_time` | manifest가 아직 유효하지 않거나 만료됨 | 고정 문구 |
+| `mft_order` | manifest 번호나 발행 시각이 캐시의 것보다 뒤로 감 등 | 고정 문구 |
+| `mft_hash` | manifest에 적힌 파일이 없거나 해시가 다름 | 파일 이름과 없음/불일치 |
+| `internal` | rpki-client 내부 오류 | 고정 문구 |
+
+`obj_fail`은 rpki-client가 실패로 세지 않는 경우도 남깁니다. TAK 실패가 그렇습니다.
+CRL이 잘못된 경우는 CRL 자체의 줄이 아니라, 그 CRL을 쓰는 manifest의 실패로
+나타납니다.
+
+**`mft_stale`** (parser): 새로 받은 manifest가 검사에서 떨어져서, **캐시에 있던
+이전 manifest로 대신 진행한 경우**입니다. rpki-client는 이 경우를 성공으로 세고,
+대부분 경고도 남기지 않습니다. PP가 잘못된 manifest를 올렸는데 RP는 이전 데이터로
+버티고 있다는 뜻이라, 이 줄이 유일한 기록입니다.
+
+필드는 `repo_id`, `file`(사용한 캐시 manifest), `cause`(새 manifest가 떨어진
+사유, 위 `reason` 값 중 하나), `detail`, `seqnum`(사용한 캐시 manifest의 번호)입니다.
+새 manifest를 아예 받지 못한 경우(가져오기 실패, `-n`)는 정상적인 캐시 사용이라
+이 줄이 없습니다. 그 경우는 parent의 `repo_try stage=cache`가 보여 줍니다.
 
 **`obj_expiring`**: 유효하지만 만료가 가까운 객체입니다. 필드는 `rsync`,
 `notify`, `tal`, `type`, `field`, `at`(만료 시각), `left_s`(남은 초), `file`입니다.
@@ -431,8 +466,9 @@ parser가 stderr에 쓰는 원래 경고에 같은 파일 경로가 들어 있�
 
 기준이 남은 시간이라서, manifest 유효기간이 짧은 CA(예: 6시간)는 정상 상태에서도
 기록됩니다. "곧 만료된다"와 "CA가 새 manifest를 늦게 내거나, RP가 새 것을 못 받아
-오고 있다"를 구분하려면 `left_ratio`를 보세요. 대부분의 manifest는 유효기간이
-24시간이고, 정상이라면 `left_ratio`가 약 0.3 이상인 상태로 받아 옵니다.
+오고 있다"를 구분하려면 `left_ratio`를 보세요. CA는 보통 manifest를 유효기간이
+끝나기 한참 전에 다시 발행하므로, `left_ratio`가 낮으면 재발행이나 가져오기가
+늦어졌다는 신호입니다.
 
 "지금"은 rpki-client가 검증에 쓰는 시각입니다. ROA/ASPA의 만료와 CRL의
 nextUpdate는 기록하지 않습니다. 둘 다 CRL 갱신 주기를 그대로 따라가고, 그 CA의
@@ -474,6 +510,9 @@ TAL별 통계가 없는 저장소는 `tal=""`로 한 줄이 나옵니다.
   `certs_deferred`에 모두 세어지므로, `certs_nonfunc` = `nonfunc` 줄 수 +
   `deferred` 줄 수입니다. rsync 주소 하나에 notify가 여러 개인 경우가 있으니
   키에서 `notify`를 빼지 마세요.
+- `obj_fail` 줄을 `(repo_id, type)`로 센 값은 `obj_invalid kind=fail` 줄을 같은
+  키로 센 값과 같습니다. 단, TAK는 `obj_invalid`가 없으므로 빼고 비교하세요.
+  `mft_stale`은 실패로 세지 않으므로 이 비교에 들어가지 않습니다.
 - `repo_try`에 나온 서로 다른 `repo_id`의 수는 요약의 `Repositories:` 합계
   (`run_end`의 `repos`)와 같습니다.
 
@@ -481,9 +520,9 @@ TAL별 통계가 없는 저장소는 `tal=""`로 한 줄이 나옵니다.
 
 ## 8. 알려진 한계
 
-- **외부 rsync는 안을 볼 수 없습니다.** 연결한 IP, 전송 크기, 파일별 정보가
-  없습니다. 이를 얻으려면 rsync 인자를 바꾸거나(`--stats`) 바깥에서 관찰해야
-  합니다(10절).
+- **외부 rsync는 안을 볼 수 없습니다.** 연결한 IP, 전송 크기, 파일별 정보는
+  rpki-client 밖의 프로그램 안에서 일어나는 일이라 이 로그에 없습니다. 어느 주소에서
+  막혔는지 진단해야 하면 10절의 선택 도구를 쓸 수 있습니다.
 - **DNS**는 운영체제가 돌려준 주소 목록뿐입니다. 리졸버에 보낸 질의, TTL, CNAME
   체인은 없습니다.
 - **IPv6**: IPv6 연결이 안 되는 환경에서는 IPv6 주소로의 `conn_fail`이
@@ -493,7 +532,9 @@ TAL별 통계가 없는 저장소는 `tal=""`로 한 줄이 나옵니다.
 - **번호는 실행마다 다릅니다.** `id`나 `repo_id`를 실행끼리 비교하지 마세요.
 - **백오프 때문에 PP가 보이지 않을 수 있습니다.** 6.3절을 보세요.
 - 한도를 넘는 값은 잘려서 `...`로 끝나거나 `truncated=1`이 붙습니다.
-- `ripe.tal` 하나로 실행하면 로그는 약 1MB이고, 대부분 `http_hdr`입니다.
+- 로그 양의 대부분은 `http_hdr`입니다.
+- rpki-client가 실패로 세지 않는 일 중 일부는 기록되지 않습니다. 예: 같은 파일을
+  두 번 처리하려 한 경우. 원래 경고에만 남습니다.
 
 ---
 
@@ -515,7 +556,11 @@ TAL별 통계가 없는 저장소는 `tal=""`로 한 줄이 나옵니다.
 
 ---
 
-## 10. 외부 관측 (strace 래퍼)
+## 10. 선택 도구: strace 래퍼
+
+**평소 측정에는 쓰지 않습니다.** 특정 PP의 rsync 연결 문제(어느 주소에서
+막혔는지)를 진단할 때만 씁니다. rsync를 느리게 만들기 때문에, 이 도구로 돌린
+실행의 시간은 측정값으로 쓰지 마세요.
 
 외부 rsync는 rpki-client가 안을 볼 수 없는 프로그램입니다(8절). `tools/trace/`는
 rpki-client를 `strace(1)` 아래에서 실행해서, rsync가 운영체제에 요청한 일 중
@@ -575,13 +620,9 @@ RPLOG ... trace: rsync_connect rsync="rsync://rpki.example.net/repo" id=12 uri="
 ### 알려진 한계
 
 - **Linux 전용**이고, `--seccomp-bpf`를 지원하는 `strace`(5.3 이상)가 필요합니다.
-- **rsync가 느려집니다.** strace를 붙이기만 해도 rsync가 파일 수에 비례해
-  느려집니다. 파일 10,000개를 로컬로 복사하는 데 0.2~1.5초 걸리던 것이 10초로
-  늘었고, 파일 28,700개를 네트워크로 받을 때는 시스템 시간이 1.6초에서 11~12초로
-  늘었습니다. 실행 전체로는 네트워크 시간이 훨씬 커서 차이가 잘 드러나지 않았습니다
-  (`ripe.tal` 기준 strace 있음 105초, 없음 122초, CPU 시간은 비슷). rsync가
-  느려지면 제한 시간에 걸리는 곳이 달라질 수 있으니, strace 실행의 rsync 시간은
-  측정값으로 쓰지 마세요.
+- **rsync가 느려집니다.** strace를 붙이기만 해도 rsync가 받는 파일 수에 비례해
+  느려집니다. 실행 전체로는 네트워크 시간이 커서 잘 드러나지 않지만, rsync가
+  느려지면 제한 시간에 걸리는 곳이 달라질 수 있습니다.
 - 운영체제가 미리 걸러 낸 주소(예: 경로가 없는 IPv6)는 보이지 않습니다. 주소가
   하나뿐이면 `candidates`는 1입니다.
 - TCP로 보낸 DNS 질의, `nscd`나 `systemd-resolved` 같은 로컬 캐시를 거친 조회,
@@ -602,6 +643,7 @@ RPLOG ... trace: rsync_connect rsync="rsync://rpki.example.net/repo" id=12 uri="
 | 줄 출력과 문자열 이스케이프 | `src/main.c`의 `rplog()`, `rplog_str()` |
 | 실행, 객체, `nca` 줄 | `src/main.c` |
 | 저장소 등록과 단계(`repo_try`, `repo_end`, `repo_stats`, `obj_expiring`) | `src/repo.c`의 `repo_lookup()`, `ta_lookup()`, `repo_done()` 등 |
+| 객체 실패와 manifest 대체(`obj_fail`, `mft_stale`) | `src/parser.c` |
 | 백오프 판단 | `src/nca.c`의 `nca_decide_retry()`, `ncas_plan_retries()` |
 | HTTP | `src/http.c` |
 | RRDP | `src/rrdp.c`, `src/rrdp_notification.c` |

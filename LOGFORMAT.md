@@ -99,7 +99,7 @@ name of the process that wrote it.
 | `http` | All HTTPS requests (RRDP files, https TAs) |
 | `rrdp` | Reads RRDP files and decides between snapshot and deltas |
 | `rsync` | Runs the external rsync program |
-| parser | Validates objects. Writes no RPLOG lines (`parent` records the results) |
+| `parser` | Validates objects. Records failed objects and replaced manifests (`obj_fail`, `mft_stale`); statistics and PP information are recorded by `parent` |
 
 ---
 
@@ -287,14 +287,15 @@ and `attempts=1`. `forced=1` is added with `-N`.
 
 | `action` | Meaning |
 |---|---|
-| `skiplist` / `not_shortlisted` | Not fetched because of the `-S` / `-H` option |
+| `skiplist` / `not_shortlisted` | Unrelated to the backoff. The CA is skipped because of the `-S` (hosts to skip) / `-H` (fetch only these hosts) option. This PP has no `repo_try` either |
 | `defer` | In backoff, not fetched this run. **So this PP has no `repo_try` at all** |
 | `retry` | In backoff, but retried this run |
 | `recovered` | Was in backoff, was retried this run and now has a valid manifest; removed from the history. Always follows a retry in the same run |
 | `first` | Became non-functional this run (logged at the end of the run) |
 
 Whether a CA is retried is decided per CA:
-- The first 3 attempts are made in a row.
+- Until it has failed 3 times, it is fetched again on every run of rpki-client.
+  This is one fetch per run, not several within one run; `attempts` counts them.
 - During the first 24 hours after it became non-functional, it is retried when 90
   minutes have passed since the last attempt.
 - After that, each run defers it with 50% probability, and even when not deferred
@@ -307,6 +308,10 @@ As a result, a PP with a single non-functional CA is retried about once a day
 after the first day, on a run picked at random. A PP with several is retried
 whenever any one of them is due, i.e. more often, and `nca action=retry` can
 appear for a CA that did not meet the one-day condition itself.
+
+The time between `since` and a `recovered` line is how long the CA was
+non-functional. Because the backoff means the RP does not check every run, it
+notices the repair late: read it as an upper bound of the outage.
 
 A broken PP can therefore be missing from `repo_try` for hours to a day. Look for
 its `nca action=defer` lines instead. Note that `-N` (retry all non-functional
@@ -404,7 +409,7 @@ Common `exit` values:
 With `exit=35`, rsync gives up at the first address that does not answer and does
 not try the remaining addresses. It does not print that address either.
 
-### 6.7 Objects (parent)
+### 6.7 Objects (parent, parser)
 
 **`obj_invalid`**: one line per object that failed validation. Fields: `rsync`,
 `notify`, `tal`, `type` (`cer`, `mft`, `crl`, `roa`, `aspa`, `spl`, `tak`, ...),
@@ -418,11 +423,42 @@ not try the remaining addresses. It does not print that address either.
 | `nonfunc` | Non-functional CA (section 6.3), one line per CA |
 | `deferred` | Non-functional CA whose fetch was deferred by the backoff. Also counted in `nonfunc` in the summary |
 
-The reason is not in the line, because validation happens in the parser, which
-does not pass the reason on. The parser's original warning on stderr contains the
-same file path, so join on `file` to get the reason. In tests this worked for 100%
-of `fail` and `gap` lines. `nonfunc` lines of CAs that became non-functional this
-run and `deferred` lines have no warning in the original output.
+This line is written by the parent when it counts the object, so it has no
+reason. The reason for `kind=fail` is in the `obj_fail` line the parser writes for
+the same object (below). For `nonfunc` and `deferred` the reason is fixed: "no
+valid manifest" and "deferred by the backoff".
+
+**`obj_fail`** (parser): written by the parser where processing an object failed,
+with the reason. Fields: `repo_id`, `type`, `file`, `reason`, `detail` (error
+text, when there is one). The parser does not know the PP's URIs or the TAL name;
+join on `repo_id` with `repo_try` or `repo_stats` of the same run.
+
+| `reason` | Meaning | `detail` |
+|---|---|---|
+| `load` | The file could not be read (including missing) | Read error text |
+| `parse` | Malformed (syntax, profile violation) | None; details are in the original warning |
+| `issuer` | Issuer certificate not found | None |
+| `x509` | Signature, certificate chain, CRL or validity check failed | Verification error text (e.g. `certificate has expired`, `CRL has expired`) |
+| `resources` | CA certificate resources outside its issuer's, BGPsec key constraint violated | None |
+| `mft_time` | Manifest not yet valid or expired | Fixed text |
+| `mft_order` | Manifest number or issue time went backwards compared with the cached one, etc. | Fixed text |
+| `mft_hash` | A file listed in the manifest is missing or has a different hash | File name and missing/mismatch |
+| `internal` | Internal rpki-client error | Fixed text |
+
+`obj_fail` also covers failures rpki-client does not count, such as TAK failures.
+A broken CRL does not get a line of its own; it shows up as a failure of the
+manifest that uses it.
+
+**`mft_stale`** (parser): the newly fetched manifest failed a check, so **the
+previous manifest from the cache was used instead**. rpki-client counts this as a
+success and mostly writes no warning. It means the PP published a bad manifest
+while the RP carries on with older data, and this line is the only record of it.
+
+Fields: `repo_id`, `file` (the cached manifest used), `cause` (why the new
+manifest failed, one of the `reason` values above), `detail`, `seqnum` (number of
+the cached manifest used). When no new manifest was fetched at all (fetch failed,
+`-n`), using the cache is normal and there is no such line; the parent's
+`repo_try stage=cache` shows that case.
 
 **`obj_expiring`**: a valid object close to its expiry. Fields: `rsync`,
 `notify`, `tal`, `type`, `field`, `at` (expiry time), `left_s` (seconds left),
@@ -435,9 +471,9 @@ run and `deferred` lines have no warning in the original output.
 
 The threshold is time left, so a CA with a short manifest validity (e.g. 6 hours)
 shows up in normal operation. To tell "about to expire" from "the CA is late with
-its new manifest, or the RP cannot fetch the new one", use `left_ratio`. Most
-manifests are valid for 24 hours and are normally fetched with `left_ratio` above
-about 0.3.
+its new manifest, or the RP cannot fetch the new one", use `left_ratio`. A CA
+normally reissues its manifest well before it expires, so a low `left_ratio` is a
+sign that reissuing or fetching is late.
 
 "Now" is the time rpki-client validates against. ROA/ASPA expiry and CRL
 nextUpdate are not logged: both follow the CRL cycle, and the manifest line
@@ -479,6 +515,9 @@ scripts that are not in this repository yet.
   `certs_nonfunc` and `certs_deferred`, so `certs_nonfunc` = `nonfunc` lines +
   `deferred` lines. Keep `notify` in the key: one rsync URI can have several
   notify URIs.
+- `obj_fail` lines counted per `(repo_id, type)` equal `obj_invalid kind=fail`
+  lines counted the same way. Leave out TAKs, which have no `obj_invalid`.
+  `mft_stale` is not a failure and is not part of this comparison.
 - The number of distinct `repo_id` values in `repo_try` equals the
   `Repositories:` total of the summary (`repos` in `run_end`).
 
@@ -486,9 +525,10 @@ scripts that are not in this repository yet.
 
 ## 8. Known limitations
 
-- **External rsync is a black box.** There is no connected IP, no transfer size
-  and no per-file information. Getting them needs different rsync arguments
-  (`--stats`) or outside observation (section 10).
+- **External rsync is a black box.** The connected IP, the transfer size and
+  per-file information happen inside a program outside rpki-client and are not
+  in this log. To find out where a connection got stuck, the optional tool in
+  section 10 can be used.
 - **DNS** is only the address list the operating system returns: no queries to
   the resolver, no TTLs, no CNAME chain.
 - **IPv6**: where IPv6 does not work, a `conn_fail` to an IPv6 address fails at
@@ -498,7 +538,9 @@ scripts that are not in this repository yet.
 - **Numbers are per run.** Never compare `id` or `repo_id` across runs.
 - **The backoff can hide PPs**, see section 6.3.
 - Values over the limits are cut and end in `...` or carry `truncated=1`.
-- A run with only `ripe.tal` writes about 1 MB of log, mostly `http_hdr`.
+- Most of the log volume is `http_hdr`.
+- Some things rpki-client does not count as failures are not recorded, e.g. an
+  attempt to process the same file twice. They are only in the original warnings.
 
 ---
 
@@ -519,7 +561,11 @@ Mask them in a copy and keep the original log.
 
 ---
 
-## 10. External observation (strace wrapper)
+## 10. Optional tool: strace wrapper
+
+**Not for regular measurements.** Use it only to diagnose rsync connection
+problems of a particular PP (which address it got stuck at). It slows rsync down,
+so do not use the times of a run made with this tool as measurements.
 
 The external rsync is a program rpki-client cannot see into (section 8).
 `tools/trace/` runs rpki-client under `strace(1)` and turns the DNS queries and
@@ -580,12 +626,8 @@ RPLOG ... trace: rsync_connect rsync="rsync://rpki.example.net/repo" id=12 uri="
 
 - **Linux only**, and needs a `strace` with `--seccomp-bpf` (5.3 or later).
 - **rsync gets slower.** Just attaching strace slows rsync down in proportion to
-  the number of files: a local copy of 10,000 files went from 0.2–1.5 s to 10 s,
-  and a network fetch of 28,700 files went from 1.6 s to 11–12 s of system time.
-  For a whole run the network dominates and the difference hardly shows
-  (`ripe.tal`: 105 s with strace, 122 s without, similar CPU time). A slower rsync
-  can hit time limits in different places, so do not use rsync times from a
-  strace run as measurements.
+  the number of files it fetches. For a whole run the network time hides most of
+  it, but a slower rsync can hit time limits in different places.
 - Addresses the operating system filters out beforehand (e.g. IPv6 without a
   route) are not seen. With only one address, `candidates` is 1.
 - DNS over TCP, lookups through a local cache such as `nscd` or
@@ -606,6 +648,7 @@ RPLOG ... trace: rsync_connect rsync="rsync://rpki.example.net/repo" id=12 uri="
 | Writing lines and escaping strings | `rplog()`, `rplog_str()` in `src/main.c` |
 | Run, object and `nca` lines | `src/main.c` |
 | Registering repositories and stages (`repo_try`, `repo_end`, `repo_stats`, `obj_expiring`) | `repo_lookup()`, `ta_lookup()`, `repo_done()` etc. in `src/repo.c` |
+| Object failures and replaced manifests (`obj_fail`, `mft_stale`) | `src/parser.c` |
 | Backoff decision | `nca_decide_retry()`, `ncas_plan_retries()` in `src/nca.c` |
 | HTTP | `src/http.c` |
 | RRDP | `src/rrdp.c`, `src/rrdp_notification.c` |
