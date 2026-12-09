@@ -128,6 +128,7 @@ struct repo {
 	int			 stats_used[TALSZ_MAX];
 	unsigned int		 id;		/* identifier */
 	uint64_t		 rp_stage_start; /* RP: last repo_try, ns */
+	char			*rp_ta_pp;	/* RP: PP name of a TA repo */
 };
 static SLIST_HEAD(, repo)	repos = SLIST_HEAD_INITIALIZER(repos);
 
@@ -346,13 +347,33 @@ repo_state_string(const struct repo *rp)
  * RP measurement: repo_try / repo_end of the stages of a PP (rrdp ->
  * rsync -> cache, ta -> cache); channel= see LOGFORMAT 6.2.
  */
-/* PP name: rsync base URI, for a TA the one stored in the tarepo. */
+/*
+ * PP name: rsync base URI; for a TA the one of the TAL's first rsync URI
+ * ("" if it has none), also with -n where there is no tarepo.
+ */
 static const char *
 rp_pp(const struct repo *rp)
 {
-	if (rp->ta != NULL)
-		return rp->ta->ppuri;
+	if (rp->rp_ta_pp != NULL)
+		return rp->rp_ta_pp;
 	return rp->repouri;
+}
+
+/* RP measurement: rsync base URI of the TAL's first rsync URI, or NULL. */
+static char *
+rp_tal_pp(const struct tal *tal)
+{
+	char	*pp = NULL;
+	size_t	 i;
+
+	for (i = 0; i < tal->num_uris; i++) {
+		if (strncasecmp(tal->uri[i], RSYNC_PROTO,
+		    RSYNC_PROTO_LEN) == 0) {
+			(void)rsync_base_uri(tal->uri[i], &pp);
+			break;
+		}
+	}
+	return pp;
 }
 
 /* The stage of the backend the PP is attached to. */
@@ -582,7 +603,6 @@ static struct tarepo *
 ta_get(struct tal *tal)
 {
 	struct tarepo *tr;
-	size_t i;
 
 	/* no need to look for possible other repo */
 
@@ -605,13 +625,7 @@ ta_get(struct tal *tal)
 	}
 
 	/* RP measurement: rsync base URI of the TAL, if it has one */
-	for (i = 0; i < tal->num_uris; i++) {
-		if (strncasecmp(tal->uri[i], RSYNC_PROTO,
-		    RSYNC_PROTO_LEN) == 0) {
-			(void)rsync_base_uri(tal->uri[i], &tr->ppuri);
-			break;
-		}
-	}
+	tr->ppuri = rp_tal_pp(tal);
 
 	/* steal URI information from TAL */
 	tr->num_uris = tal->num_uris;
@@ -1405,8 +1419,6 @@ struct repo *
 ta_lookup(int id, struct tal *tal)
 {
 	struct repo	*rp;
-	char		*pp = NULL;
-	size_t		 i;
 
 	if (tal->num_uris == 0)
 		errx(1, "TAL %s has no URI", tal->descr);
@@ -1421,20 +1433,15 @@ ta_lookup(int id, struct tal *tal)
 	rp->basedir = repo_dir(tal->descr, "ta", 0);
 	if ((rp->repouri = strdup(tal->uri[0])) == NULL)
 		err(1, NULL);
+	/* RP measurement: PP name, the same with -n (no tarepo) */
+	if ((rp->rp_ta_pp = rp_tal_pp(tal)) == NULL &&
+	    (rp->rp_ta_pp = strdup("")) == NULL)
+		err(1, NULL);
 
 	/* check if sync disabled ... */
 	if (noop) {
 		logx("%s: using cache", rp->basedir);
-		/* RP measurement: same PP name as the tarepo would have */
-		for (i = 0; i < tal->num_uris; i++) {
-			if (strncasecmp(tal->uri[i], RSYNC_PROTO,
-			    RSYNC_PROTO_LEN) == 0) {
-				(void)rsync_base_uri(tal->uri[i], &pp);
-				break;
-			}
-		}
-		rp_repo_try(rp, pp, "cache", " reason=noop");
-		free(pp);
+		rp_repo_try(rp, rp_pp(rp), "cache", " reason=noop");
 		entityq_flush(&rp->queue, rp);
 		return rp;
 	}
@@ -1445,7 +1452,7 @@ ta_lookup(int id, struct tal *tal)
 
 	rp->ta = ta_get(tal);
 	/* ta_get() always creates a new tarepo */
-	rp_repo_try(rp, rp->ta->ppuri, "ta", " ta_id=%u channel=new",
+	rp_repo_try(rp, rp_pp(rp), "ta", " ta_id=%u channel=new",
 	    rp->ta->id);
 
 	/* need to check if it was already loaded */
@@ -2546,6 +2553,7 @@ repo_free(void)
 		free(rp->repouri);
 		free(rp->notifyuri);
 		free(rp->basedir);
+		free(rp->rp_ta_pp);
 		free(rp);
 	}
 
