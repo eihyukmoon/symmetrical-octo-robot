@@ -203,7 +203,7 @@ parent: repo_end  ... stage=rrdp result=fail
 parent: repo_try  ... stage=rsync rsync_id=61 channel=new
 rsync:  rsync_queue / rsync_start / rsync_stderr ... / rsync_end ... result=fail exit=35
 parent: repo_end  ... stage=rsync result=fail
-parent: repo_try  ... stage=cache
+parent: repo_try  ... stage=cache reason=failed
 ```
 
 ---
@@ -243,7 +243,7 @@ A run killed for exceeding its time limit ("excessive runtime") has no `run_end`
 | `ta` | `ta_id`, `channel=new` | Fetching a TA certificate |
 | `rrdp` | `notify`, `rrdp_id`, `channel` | The repository has a notify URI |
 | `rsync` | `rsync_id`, `channel` | No notify URI, or after RRDP failed |
-| `cache` | `reason` (may be absent) | Using the cache without fetching |
+| `cache` | `reason` | Using the cache without fetching |
 
 `channel` says how the repository relates to the fetch (section 1.3):
 - `new`: this repository started the fetch. Only then is there network traffic.
@@ -253,11 +253,17 @@ A run killed for exceeding its time limit ("excessive runtime") has no `run_end`
   the result at once.
 
 The `reason` of `stage=cache`:
-- `noop`: the `-n` option (use the cache, fetch nothing).
+- `noop`: run with `-n` (offline mode), so nothing is fetched from the network.
 - `repo_limit`: too many repositories under one TAL (1000); no more fetching after
   that.
 - `deadline`: the sync deadline of the run has passed.
-- absent: the earlier stages (RRDP, rsync) failed.
+  These two are also used when RRDP failed while fetching was stopped, so rsync is
+  not tried.
+- `file_failed`: an RRDP file could not be written to disk. This is a problem of
+  our own disk (space, permissions, ...); rpki-client warns that it falls back to
+  rsync but does not.
+- `failed`: a stage that was tried failed (rsync, TA, or a new fetch that failed
+  at once), or the repository joined a fetch that had already failed.
 
 **`repo_end`**: the stage ended.
 - `result=ok|fail`: the result this repository got. A joined repository gets the

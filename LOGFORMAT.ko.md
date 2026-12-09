@@ -202,7 +202,7 @@ parent: repo_end  ... stage=rrdp result=fail
 parent: repo_try  ... stage=rsync rsync_id=61 channel=new
 rsync:  rsync_queue / rsync_start / rsync_stderr ... / rsync_end ... result=fail exit=35
 parent: repo_end  ... stage=rsync result=fail
-parent: repo_try  ... stage=cache
+parent: repo_try  ... stage=cache reason=failed
 ```
 
 ---
@@ -243,7 +243,7 @@ parent: repo_try  ... stage=cache
 | `ta` | `ta_id`, `channel=new` | TA 인증서를 가져올 때 |
 | `rrdp` | `notify`, `rrdp_id`, `channel` | notify 주소가 있을 때 |
 | `rsync` | `rsync_id`, `channel` | notify 주소가 없거나, RRDP가 실패한 뒤 |
-| `cache` | `reason`(없을 수도 있음) | 가져오지 않고 캐시를 쓸 때 |
+| `cache` | `reason` | 가져오지 않고 캐시를 쓸 때 |
 
 `channel`은 이 저장소가 가져오기(1.3절)와 어떤 관계인지를 나타냅니다.
 - `new`: 이 저장소가 가져오기를 새로 시작했습니다. 네트워크 요청은 이때만
@@ -253,10 +253,15 @@ parent: repo_try  ... stage=cache
   받습니다.
 
 `stage=cache`의 `reason`은 다음과 같습니다.
-- `noop`: `-n` 옵션(가져오지 않고 캐시만 사용).
+- `noop`: `-n`(오프라인 모드)으로 실행해서 네트워크에 접속하지 않음.
 - `repo_limit`: 한 TAL 아래 저장소가 너무 많아(1000개) 그 뒤로는 가져오지 않음.
 - `deadline`: 실행 전체의 동기화 마감이 지남.
-- 없음: 앞 단계(RRDP, rsync)가 모두 실패한 뒤.
+  이 두 값은 가져오기를 멈춘 상태에서 RRDP가 실패해 rsync로 넘어가지 않을 때도
+  쓰입니다.
+- `file_failed`: RRDP 파일을 디스크에 쓰지 못함. 우리 쪽 디스크 문제(공간, 권한
+  등)이며, rpki-client는 rsync로 넘어간다고 경고하지만 넘어가지 않음.
+- `failed`: 시도한 단계(rsync, TA, 또는 바로 실패한 새 가져오기)가 실패했거나,
+  이미 실패로 끝난 가져오기에 합류함.
 
 **`repo_end`**: 단계가 끝났습니다.
 - `result=ok|fail`: 이 저장소가 받은 결과. 합류한 저장소는 그 가져오기의 결과를
