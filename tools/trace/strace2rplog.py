@@ -6,8 +6,9 @@ usage: strace2rplog.py <output directory of rp-run.sh>
 
 Reads <dir>/st.<pid> and <dir>/run.log, writes <dir>/trace.log and puts
 the same lines into run.log: the lines of run.log keep their order, each
-trace line goes before the first line with a later time (after the lines
-with the same time), trace_summary at the end with the time of the line
+trace line goes before the first RPLOG line with a later time (after the
+lines with the same time; the other lines, stamped by rp-stamp.py, are
+not looked at), trace_summary at the end with the time of the line
 before it. Trace lines already in run.log (an earlier conversion) are
 replaced, so it can be run again as long as the st.* files are there.
 For a directory of the old rp-trace.sh (rpki.log, no run.log) only
@@ -528,10 +529,12 @@ class Converter:
                 if m is not None and m.group(3) == b'trace':
                     continue        # from an earlier conversion
                 us = line_us(l)
-                if us is None:
-                    us = last       # no time: same as the line before
-                last = us
-                while us is not None and k < len(trace) and \
+                if us is not None:
+                    last = us
+                # only the time of an RPLOG line places the trace lines:
+                # a stamped line has the time rp-stamp.py read it, later
+                # than when it was written; it stays where it is
+                while m is not None and k < len(trace) and \
                         trace[k][0] < us:
                     o.write(trace[k][1].encode('utf-8', 'surrogateescape')
                             + b'\n')
