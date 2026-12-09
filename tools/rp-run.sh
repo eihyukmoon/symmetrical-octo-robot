@@ -5,20 +5,24 @@
 # usage: rp-run.sh [--strace] <output directory> -- <rpki-client arguments>
 #
 # The rpki-client binary is $RPKI_CLIENT, or src/rpki-client of this
-# source tree. Its stdout goes to <dir>/rpki.out. Its stderr goes through
-# rp-stamp.py to <dir>/run.log: RPLOG lines ("<time> RPLOG <proc>: ...")
-# as they are, every other line with the time it was written in front, in
-# the same format, so that every line starts with its time.
-# The first line of run.log is run_info (rp-stamp.py --run-info): the git
-# describe of this source tree, the rpki-client arguments, the rsync
-# program (-e) and its version. Without python3 there is no run_info
-# and the stderr goes to run.log as it is, with a warning.
+# source tree. Its stderr goes through rp-stamp.py to <dir>/run.log:
+# RPLOG lines ("<time> RPLOG <proc>: ...") as they are, every other line
+# with the time it was written in front, in the same format, so that
+# every line starts with its time. Its stdout (the summary) goes through
+# rp-stamp.py too, into a temporary file in <dir> that is put at the end
+# of run.log when rpki-client has exited, so it never mixes with the
+# stderr lines. The first line of run.log is run_info (rp-stamp.py
+# --run-info): the git describe of this source tree, the rpki-client
+# arguments, the rsync program (-e) and its version. Without python3
+# there is no run_info and stderr and stdout go to run.log as they are,
+# with a warning.
 #
 # --strace: rpki-client runs under strace, which records the system calls
 # the external rsync children need for trace/strace2rplog.py (process
 # creation, sockets, connect(2) and its result, DNS queries and answers)
-# in <dir>/st.<pid>. After the run strace2rplog.py puts its lines
-# (rsync_dns, rsync_connect, trace_summary at the end) into run.log and
+# in <dir>/st.<pid>. After the run (and after the stdout is in run.log)
+# strace2rplog.py puts its lines (rsync_dns, rsync_connect, trace_summary
+# as the last line) into run.log and
 # the st.* and trace.log files are removed. If the conversion cannot be
 # done they are kept, with a warning; strace2rplog.py <dir> can then be
 # run again by hand.
@@ -52,12 +56,10 @@ if [ $trace -eq 1 ]; then
 fi
 
 mkdir -p "$out" || exit 2
-for f in run.log rpki.out; do
-	if [ -e "$out/$f" ]; then
-		echo "$0: $out/$f already exists" >&2
-		exit 2
-	fi
-done
+if [ -e "$out/run.log" ]; then
+	echo "$0: $out/run.log already exists" >&2
+	exit 2
+fi
 if ls "$out"/st.* >/dev/null 2>&1; then
 	echo "$0: $out already has st.* files" >&2
 	exit 2
@@ -91,19 +93,29 @@ else
 	set -- "$client" "$@"
 fi
 
+# stdout of rpki-client until it has exited
+tmp=$(mktemp "$out/.stdout.XXXXXX") || exit 2
+trap 'rm -f "$tmp"' EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
+
 start=$(date +%s.%N)
 if [ $py -eq 1 ]; then
-	# stderr through the pipe, stdout to rpki.out; the exit code of
-	# rpki-client comes back on fd 3, not the one of the filter
-	rc=$( { { "$@" 2>&1 >"$out/rpki.out" 3>&-; echo $? >&3; } |
-	    python3 "$here/rp-stamp.py" >>"$out/run.log" 3>&-; } 3>&1 )
+	# stderr through one rp-stamp.py to run.log, stdout (fd 4) through
+	# another to the temporary file; the exit code of rpki-client comes
+	# back on fd 3, not the one of a filter
+	rc=$( { { { "$@" 2>&1 >&4 3>&- 4>&-; echo $? >&3; } |
+	    python3 "$here/rp-stamp.py" >>"$out/run.log" 3>&- 4>&-; } 4>&1 |
+	    python3 "$here/rp-stamp.py" >"$tmp" 3>&-; } 3>&1 )
 else
 	echo "$0: warning: python3 not found, run.log has no times" \
 	    "and no run_info" >&2
-	"$@" >"$out/rpki.out" 2>>"$out/run.log"
+	"$@" >"$tmp" 2>>"$out/run.log"
 	rc=$?
 fi
 end=$(date +%s.%N)
+cat "$tmp" >>"$out/run.log"
+rm -f "$tmp"
 
 elapsed=$(echo "$start $end" | awk '{ printf "%.3f", $2 - $1 }')
 echo "rp-run: rc=$rc elapsed_s=$elapsed, output in $out" >&2

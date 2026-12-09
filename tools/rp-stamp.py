@@ -9,7 +9,7 @@ in the same format:
   2026-12-09T01:38:10.927129Z rpki-client: ...
 
 Each line is written and flushed as soon as it is read. Used by
-tools/rp-run.sh for the stderr of rpki-client.
+tools/rp-run.sh for the stderr and the stdout of rpki-client.
 
 rp-stamp.py --run-info <source tree> <rpki-client arguments> prints the
 run_info line rp-run.sh puts first in run.log:
