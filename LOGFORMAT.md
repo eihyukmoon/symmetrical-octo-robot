@@ -223,15 +223,13 @@ made in.
 | `rsync_prog`, `rsync_version` | The rsync program used and its version (first line of `--version`) |
 | `timeout`, `repo_timeout`, `deadline_s` | Time limit of the whole run (`-s`), time limit of one repository, seconds until the sync deadline (0 = none) |
 
-**`run_end`**: once, just before the stdout summary. It carries every value of the
-summary (`roas`, `roas_fail`, `roas_invalid`, `certs`, `certs_invalid`,
-`certs_nonfunc`, `certs_deferred`, `mfts`, `mfts_fail`, `mfts_gap`, `crls`,
-`repos`, `new_files`, `del_files`, `vrps`, `vrps_uniqs`, the CCR hashes, ...),
-plus:
+**`run_end`**: once, just before the stdout summary. Fields:
 - `elapsed_us`: time since `run_start`.
 - `rc`: rpki-client's exit code.
 - `nofetch_reason`: why fetching was stopped during the run, if it was: `none`,
   `repo_limit` or `deadline` (section 6.2).
+- `repos`: number of repositories registered in this run.
+- `vrps_uniqs`: final number of VRPs, duplicates removed.
 
 A run killed for exceeding its time limit ("excessive runtime") has no `run_end`.
 
@@ -466,9 +464,9 @@ scripts that are not in this repository yet.
   the fetch (except with `file_failed=1`).
 - Each `rsync_queue` has exactly one `rsync_end` or `rsync_cancel`, and
   `rsync_end result` equals `repo_end stage=rsync result`.
-- The sum over all `repo_stats` lines equals `run_end`; add repository-wide
-  values once per `repo_id`. Exception: `del_files` and `del_extra_files` can be
-  **smaller** than `run_end`, because files that belong to no repository and are
+- The sum over all `repo_stats` lines equals the matching value of the stdout
+  summary; add repository-wide values once per `repo_id`. Exception: `del_files`
+  and `del_extra_files` can be **smaller** than the summary, because files that belong to no repository and are
   removed in the cleanup count only in the global total.
 - `obj_invalid` lines counted per `(rsync, notify, tal, type, kind)` equal the
   `repo_stats` counters of the same key. A `deferred` line counts in both

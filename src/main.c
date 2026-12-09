@@ -465,43 +465,15 @@ rp_run_start(int argc, char **argv, const char *rsync_prog,
 	    deadline != 0 ? (long long)(deadline - start_mono) : 0LL);
 }
 
-/* run_end: the values of the stdout summary, printed right after it. */
+/* run_end: printed just before the stdout summary. */
 static void
-rp_run_end(const struct stats *st, const struct validation_data *vd,
-    int rc)
+rp_run_end(const struct stats *st, int rc)
 {
-	const struct repotalstats *t = &st->repo_tal_stats;
-	const struct repostats *r = &st->repo_stats;
-	char	 spl[160] = "";
-
-	if (experimental)
-		snprintf(spl, sizeof(spl), " spls=%u spls_fail=%u "
-		    "spls_invalid=%u", t->spls, t->spls_fail,
-		    t->spls_invalid);
-	rplog("parent", "run_end", "processing_s=%lld user_s=%lld "
-	    "system_s=%lld skiplist_entries=%u ccr_mfts_hash=%s "
-	    "ccr_vrps_hash=%s ccr_vaps_hash=%s roas=%u roas_fail=%u "
-	    "roas_invalid=%u aspas=%u aspas_fail=%u aspas_invalid=%u%s "
-	    "brks=%u certs=%u certs_invalid=%u certs_nonfunc=%u "
-	    "certs_deferred=%u tals=%u tals_invalid=%u mfts=%u mfts_fail=%u "
-	    "mfts_gap=%u crls=%u taks=%u repos=%u new_files=%u del_files=%u "
-	    "del_dirs=%u extra_files=%u del_extra_files=%u vrps=%u "
-	    "vrps_uniqs=%u vaps=%u vaps_uniqs=%u vaps_overflowed=%u vsps=%u "
-	    "vsps_uniqs=%u elapsed_us=%llu rc=%d nofetch_reason=%s",
-	    (long long)st->elapsed_time.tv_sec,
-	    (long long)st->user_time.tv_sec,
-	    (long long)st->system_time.tv_sec, st->skiplistentries,
-	    vd->ccr.mfts_hash, vd->ccr.vrps_hash, vd->ccr.vaps_hash,
-	    t->roas, t->roas_fail, t->roas_invalid, t->aspas, t->aspas_fail,
-	    t->aspas_invalid, spl, t->brks, t->certs, t->certs_fail,
-	    t->certs_nonfunc, t->certs_nonfunc_deferred, st->tals,
-	    talsz - st->tals, t->mfts, t->mfts_fail, t->mfts_gap, t->crls,
-	    t->taks, st->repos, r->new_files, r->del_files, r->del_dirs,
-	    r->extra_files, r->del_extra_files, t->vrps, t->vrps_uniqs,
-	    t->vaps, t->vaps_uniqs, t->vaps_overflowed, t->vsps,
-	    t->vsps_uniqs,
+	rplog("parent", "run_end", "elapsed_us=%llu rc=%d nofetch_reason=%s "
+	    "repos=%u vrps_uniqs=%u",
 	    (unsigned long long)((getmonotime_ns() - rp_env.start) / 1000),
-	    rc, repo_nofetch_reason());
+	    rc, repo_nofetch_reason(), st->repos,
+	    st->repo_tal_stats.vrps_uniqs);
 }
 
 /*
@@ -2067,7 +2039,7 @@ main(int argc, char *argv[])
 		rc = 1;
 
 	rp_repo_stats(talsz);
-	rp_run_end(&stats, &vd, rc);
+	rp_run_end(&stats, rc);
 
 	printf("Processing time %lld seconds "
 	    "(%lld seconds user, %lld seconds system)\n",

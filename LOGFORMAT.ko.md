@@ -222,15 +222,14 @@ parent: repo_try  ... stage=cache
 | `rsync_prog`, `rsync_version` | 사용하는 rsync 프로그램과 그 버전(`--version` 출력의 첫 줄) |
 | `timeout`, `repo_timeout`, `deadline_s` | 실행 전체 제한 시간(`-s`), 저장소 하나의 제한 시간, 동기화 마감까지 남은 초(0이면 마감 없음) |
 
-**`run_end`**: stdout 요약을 출력하기 직전에 한 번 나옵니다. 요약에 나오는 값을
-모두 담습니다(`roas`, `roas_fail`, `roas_invalid`, `certs`, `certs_invalid`,
-`certs_nonfunc`, `certs_deferred`, `mfts`, `mfts_fail`, `mfts_gap`, `crls`,
-`repos`, `new_files`, `del_files`, `vrps`, `vrps_uniqs`, CCR 해시 등). 그 밖에
-다음 필드가 있습니다.
+**`run_end`**: stdout 요약을 출력하기 직전에 한 번 나옵니다. 필드는 다음과
+같습니다.
 - `elapsed_us`: `run_start`부터 걸린 시간.
 - `rc`: rpki-client의 종료 코드.
 - `nofetch_reason`: 실행 중에 가져오기를 멈췄다면 그 이유. `none`, `repo_limit`,
   `deadline` 중 하나(6.2절).
+- `repos`: 이번 실행에서 등록된 저장소 수.
+- `vrps_uniqs`: 중복을 뺀 최종 VRP 수.
 
 제한 시간을 넘겨 강제 종료("excessive runtime")된 실행에는 `run_end`가 없습니다.
 
@@ -461,9 +460,9 @@ TAL별 통계가 없는 저장소는 `tal=""`로 한 줄이 나옵니다.
   같습니다(`file_failed=1`인 경우는 예외).
 - `rsync_queue`마다 `rsync_end`나 `rsync_cancel`이 정확히 하나 있고,
   `rsync_end`의 `result`는 `repo_end stage=rsync`의 `result`와 같습니다.
-- 모든 `repo_stats` 줄을 더한 값은 `run_end`와 같습니다. 저장소 단위 값은
-  `repo_id`마다 한 번만 더하세요. 예외로 `del_files`와 `del_extra_files`는
-  `run_end`보다 **작을 수 있습니다**. 어느 저장소에도 속하지 않는 파일을 정리하며
+- 모든 `repo_stats` 줄을 더한 값은 stdout 요약의 해당 값과 같습니다. 저장소
+  단위 값은 `repo_id`마다 한 번만 더하세요. 예외로 `del_files`와
+  `del_extra_files`는 요약보다 **작을 수 있습니다**. 어느 저장소에도 속하지 않는 파일을 정리하며
   지운 것은 전체 합계에만 들어가기 때문입니다.
 - `obj_invalid` 줄을 `(rsync, notify, tal, type, kind)`로 센 값은 같은 키의
   `repo_stats` 카운터와 같습니다. `deferred` 줄은 `certs_nonfunc`와
