@@ -652,8 +652,8 @@ tools/rp-run.sh --strace <디렉터리> -- <rpki-client 인자>
 ```
 
 - 결과는 `--strace` 없이 돌릴 때와 같은 두 파일(`run.log`, `rpki.out`)입니다.
-  변환한 줄(`rsync_dns`, `rsync_connect`)이 `run.log`의 시각에 맞는 자리에 끼워져
-  있고, 맨 끝 줄은 변환 요약(`trace_summary`)입니다. 기존 줄의 순서는 바뀌지
+  변환한 줄(`rsync_dns`, `rsync_connect`)이 RPLOG 줄의 시각에 맞는 자리에 끼워져
+  있고(시각이 붙은 원래 경고는 기준으로 쓰지 않음), 맨 끝 줄은 변환 요약(`trace_summary`)입니다. 기존 줄의 순서는 바뀌지
   않습니다.
 - 추적 원본(`st.<pid>`)은 변환이 끝나면 지웁니다. 변환에 실패하거나 `python3`가
   없으면 원본을 남기고 경고만 합니다. 그때는 문제를 고친 뒤

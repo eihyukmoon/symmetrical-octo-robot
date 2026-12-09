@@ -665,7 +665,8 @@ tools/rp-run.sh --strace <dir> -- <rpki-client arguments>
 
 - The result is the same two files as without `--strace` (`run.log`,
   `rpki.out`). The converted lines (`rsync_dns`, `rsync_connect`) are put into
-  `run.log` where their times fit, and the last line is the conversion summary
+  `run.log` where their times fit among the RPLOG lines (the time-stamped
+  original warnings are not used for this), and the last line is the conversion summary
   (`trace_summary`). The order of the existing lines is not changed.
 - The raw traces (`st.<pid>`) are removed after the conversion. If the conversion
   fails or `python3` is missing, they are kept with a warning; fix the problem and
