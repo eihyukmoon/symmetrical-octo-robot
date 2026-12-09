@@ -2,123 +2,178 @@
 
 English | [한국어](LOGFORMAT.ko.md)
 
-This fork of rpki-client 9.9 writes **RPLOG** lines that record how the relying
-party (RP) fetches from publication points (PPs): DNS/HTTP/rsync requests, the
-RRDP decisions and the fallback to rsync, invalid and soon-to-expire objects, and
-the time and traffic each step takes.
+This fork of rpki-client 9.9 writes **RPLOG** lines. They record how the relying
+party (RP) fetches data from publication points (PPs):
+
+- DNS/HTTP/rsync requests and their results
+- the decision to fetch over RRDP, fall back to rsync, or use the cache
+- invalid objects and objects close to expiry
+- the time and traffic of each step
 
 RPLOG lines are always written, whatever `-v` is set to. The original rpki-client
 output (warnings on stderr, summary on stdout) is unchanged.
 
-Source of truth: `rplog()` / `rplog_str()` in `src/main.c` and the `rp_*` helpers
-in `src/main.c`, `src/repo.c`, `src/http.c`, `src/rrdp.c` and `src/rsync.c`.
+This document tries to explain the log from what the RP does, without reading the
+code. Code locations are collected in the appendix.
 
 ---
 
-## 1. Line format
+## 1. Background: how the RP synchronises PPs
+
+Most fields point to one step of the following process.
+
+### 1.1 Registering repositories
+
+1. The RP reads a TAL and fetches the TA certificate.
+2. While validating, each time it meets a CA certificate it reads two URIs from
+   the certificate's SIA:
+   - the **rsync URI** (caRepository), where the CA publishes. Mandatory.
+   - the **notify URI** (rpkiNotify), the RRDP notification URI for the same
+     place. Optional.
+3. The rsync URI is reduced to its **base URI**, `rsync://host/module`.
+4. The RP registers each **(rsync base URI, notify URI) pair** as one
+   **repository** to synchronise. A new pair becomes a new repository; a pair it
+   has seen before reuses that repository.
+
+So thousands of CAs publishing in one PP make one repository. On the other hand,
+the same rsync URI with a different notify URI, or with and without one, makes a
+different repository. A TA certificate is fetched from the TAL, not from a CA's
+SIA, so each TAL registers its own.
+
+### 1.2 Stages: RRDP → rsync → cache
+
+Each repository tries, in order:
+
+1. **RRDP**: if it has a notify URI and RRDP is on (no `-R`), fetch over HTTPS.
+2. **rsync**: if there is no notify URI or RRDP failed, fetch with rsync.
+3. **cache**: if that fails too, or the RP decided not to fetch, use the
+   previously validated cache.
+
+A TA tries the URIs listed in the TAL (https or rsync) one after another.
+
+### 1.3 Shared fetches and joining
+
+The actual download, the **fetch**, is done once per URI, not once per repository:
+
+- one RRDP fetch **per notify URI**. Repositories with the same notify URI share
+  it. For example, APNIC serves two repositories with different rsync URIs
+  (`repository` and `member_repository`) from one notification.
+- one rsync fetch **per rsync base URI**.
+- one TA fetch per TAL.
+
+A fetch is done at most once per run. When a repository starts a stage and the
+fetch has already been started, it does not download again: it **joins** that
+fetch and gets its result. An RRDP fetch downloads everything in the
+notification, so the data of the joined repositories comes in with it.
+
+### 1.4 rpki-client's processes
+
+rpki-client splits its work over several processes. Each RPLOG line carries the
+name of the process that wrote it.
+
+| Process | Job |
+|---|---|
+| `parent` | Runs the whole thing: decides what to fetch, moves repositories between stages, collects results and statistics |
+| `http` | All HTTPS requests (RRDP files, https TAs) |
+| `rrdp` | Reads RRDP files and decides between snapshot and deltas |
+| `rsync` | Runs the external rsync program |
+| parser | Validates objects. Writes no RPLOG lines (`parent` records the results) |
+
+---
+
+## 2. Line format
 
 ```
-RPLOG <UTC timestamp> <proc>: <event> key=value key="value" ...
+RPLOG <UTC time> <process>: <event> name=value name="value" ...
 RPLOG 2026-12-05T03:10:01.046437Z rsync: rsync_stderr rsync="rsync://krill.ca-bc-01.ssmidge.xyz/repo" id=117 uri="rsync://krill.ca-bc-01.ssmidge.xyz/repo" line="rsync error: ..."
 ```
 
-- **Timestamp**: wall clock (`CLOCK_REALTIME`), UTC, microseconds, ISO 8601 with `Z`.
-- **proc**: the rpki-client process that wrote the line: `parent`, `http`, `rrdp`
-  or `rsync`. The parser process writes no RPLOG lines.
-- **Fields** are `key=value`. A value that may contain spaces or comes from outside
-  (URIs, error texts, header lines, file names) is in double quotes and escaped by
-  `rplog_str()`:
-  - `vis(3)` `VIS_SAFE` encoding first, then `\"`, `\n`, `\r`, `\t`, `\b`, `\a`
-    for anything left; bytes 0x1c / 0x9c / 0xdc are written in octal (`\034`, ...).
-  - The result contains no `"` and no line break, and every `\` starts a complete
-    escape sequence, so a quoted value can be matched with `"([^"\\]|\\.)*"`.
-  - A value that was cut ends in `...`. URIs are cut at 512 bytes (`RPLOG_URI_MAX`).
-- An **empty value** is written as `key=` (unquoted) or `key=""` (quoted).
-- **Optional flags** such as `truncated=1`, `aborted=1` or `file_failed=1` only
+- **Time**: wall clock, UTC, ISO 8601 with microseconds and a trailing `Z`.
+- **Fields** are `name=value`. A value that can contain spaces or comes from
+  outside (URIs, error texts, header lines, file paths) is in double quotes.
+  - Inside quotes, `"`, line breaks, tabs and the like are written as in C
+    strings (`\"`, `\n`, `\t`, ...). Unprintable bytes use `vis(3)` notation
+    (`\^C`, `\M-x`, octal `\034`, ...).
+  - So a quoted value never contains a raw quote or line break, and can be
+    matched with `"([^"\\]|\\.)*"`.
+  - Values that are too long are cut and end in `...`. URIs are cut at 512 bytes.
+- An **empty value** is `name=` or `name=""`.
+- **Marker fields** such as `truncated=1`, `aborted=1` or `file_failed=1` only
   appear when they apply.
-- Each line is written with **one `write(2)`** and is shorter than 4096 bytes,
-  so lines from different processes never interleave inside a line.
-- stderr is **line buffered** in every process (`setvbuf(..., _IOLBF)`). An
-  ordinary rpki-client warning therefore also goes out in one write, and an RPLOG
-  line always starts at the beginning of a line.
+- A line is shorter than 4096 bytes and is written in one piece, so lines from
+  different processes never mix within a line and an RPLOG line always starts at
+  the beginning of a line. The original rpki-client warnings are also written one
+  line at a time.
 
 ### Reading the log
 
-RPLOG lines share stderr with the ordinary rpki-client warnings. Select them with
-`grep '^RPLOG '`. The warnings are still useful (see `obj_invalid`, section 5.7).
+RPLOG lines share stderr with the original rpki-client warnings. Select them with
+`grep '^RPLOG '`. The warnings are still useful (see `obj_invalid`, section 6.7).
 
-Lines from different processes are ordered by when they were written, not by
-cause and effect. To order events of one fetch, use the timestamps together
-with the identifiers in section 2.
+Lines from different processes come in the order they were written, not in order
+of cause and effect. To follow one fetch, use the times together with the
+identifiers in section 3.
 
 ---
 
-## 2. Identifiers
+## 3. Identifiers
 
-| Field | Meaning | Scope |
+| Field | What it points to | Scope |
 |---|---|---|
-| `rsync` | **The PP key.** The rsync base URI (`rsync://host/module`) of the repository. For a TA, the rsync base of the TAL's rsync URI, or empty if the TAL has none. Present on every line that concerns a PP. | Stable across runs |
-| `notify` | RRDP notification URI from the CA certificate's SIA, as published (not normalised). | Stable across runs |
-| `id` | Id of the **fetch channel**: the RRDP channel in `rrdp` lines (`rrdp_id`), the rsync channel or TA fetch in `rsync` lines, and in `http` lines the RRDP channel or TA fetch that sent the request (the notification, snapshot and delta requests of one channel all share its id). | **One run only** |
-| `repo_id` | Id of the **repository object** (`struct repo`) in `parent` lines: rpki-client's record of one PP. See below. | **One run only** |
-| `rrdp_id`, `rsync_id`, `ta_id` | In `repo_try`: the `id` of the channel the repository was attached to. | One run only |
-| `tal` | TAL name (`ripe`, `apnic`, ...). | Stable |
-| `file` | Object path relative to the cache directory. | Stable |
+| `rsync` | **The name of the PP**: the repository's rsync base URI (`rsync://host/module`). For a TA, the base of the TAL's rsync URI, or empty if the TAL has none. On every line about a PP. | Same across runs |
+| `notify` | RRDP notification URI from the CA certificate's SIA, exactly as written there. | Same across runs |
+| `repo_id` | **Repository number.** One per repository the RP registered, i.e. per (rsync base URI, notify URI) pair (section 1.1). In `parent` lines. | **One run only** |
+| `id` | **Fetch number.** The number of the download job (section 1.3). In `rrdp`, `rsync` and `http` lines. In `http` lines it is the RRDP or TA fetch that sent the request, so the notification, snapshot and delta requests of one RRDP fetch all have the same `id`. | **One run only** |
+| `rrdp_id`, `rsync_id`, `ta_id` | In `repo_try`: the `id` of the fetch that brings in this repository's data. | One run only |
+| `tal` | TAL name (`ripe`, `apnic`, ...). | Same across runs |
+| `file` | Object path relative to the cache directory. | Same across runs |
 
-**`repo_id` is per PP, not per CA.** When rpki-client processes a CA
-certificate, it looks for a repository object with the same rsync base URI and
-the same notify URI (or both without one). It creates a new object only if none
-exists. So all the CAs that publish in one PP share one `repo_id`. For example,
-the thousands of CAs hosted at `rsync://rpki.ripe.net/repository` have a single
-`repo_id`. Details:
-- The same rsync base with a different notify URI, or with and without one, gives
-  separate objects (e.g. the amazonaws PPs: one rsync base, three notify URIs).
-- The TAL does not matter: a PP reached from several TALs is one object. Per-TAL
-  numbers are in `repo_stats`, which has one line per repository and TAL.
-- A trust anchor gets its own object per TAL, keyed by the TAL's first URI
-  (usually an `https://` URI). Its `rsync=` field still shows the rsync base of
-  the TAL's rsync URI.
+### How `repo_id` and `id` relate
 
-**`id` and `repo_id` are different things.** All ids come from one counter, so
-the values never collide. But a channel can serve several repositories:
-- Two PPs with the same notification URI share one RRDP channel. For example,
-  APNIC serves `repository` and `member_repository` from one notification.
-- A repository can move from its RRDP channel to an rsync channel.
+All numbers come from one counter, so they never collide. Usually one repository
+has one fetch, but not always:
 
-To join `parent` lines with `http`/`rrdp`/`rsync` lines, use
-`(rsync, rrdp_id|rsync_id|ta_id)` from `repo_try` against `(rsync, id)`.
+- Several repositories share one fetch (APNIC in section 1.3: two `repo_id`s, one
+  RRDP `id`).
+- A repository that moves from RRDP to rsync has two `id`s for one `repo_id`.
+- One rsync URI with several notify URIs gives several `repo_id`s for one `rsync`
+  value (e.g. amazonaws: three notify URIs, three `repo_id`s).
 
-For one PP across runs, key on `rsync` (plus `notify` where needed). Ids are
-reassigned every run.
+To join `parent` lines with `http`/`rrdp`/`rsync` lines, match
+`(rsync, rrdp_id|rsync_id|ta_id)` from `repo_try` with `(rsync, id)`.
+
+To follow a PP across runs, use `rsync` (and `notify` where needed). Numbers are
+assigned anew every run.
 
 ---
 
-## 3. Time and size fields
+## 4. Time and size
 
-- All `*_us` durations are measured with `CLOCK_MONOTONIC`, in microseconds.
+- Durations ending in `_us` are microseconds, measured with a clock that is not
+  affected by changes to the system time.
 - `at=`, `since=`, `last_attempt=`, `this_update=` are UTC ISO 8601 with second
   precision.
 - `bytes` is the HTTP body after decompression, i.e. what is written to disk.
-  `wire_bytes` is the body as read from the connection: before inflate, without
-  chunk framing, without headers and without TLS overhead.
+- `wire_bytes` is the body as read from the network: before decompression,
+  without headers, without chunked-encoding framing and without TLS overhead.
 
 ---
 
-## 4. Typical sequences
+## 5. Typical sequences
 
-PP fetched over RRDP, nothing new (304):
+Fetched over RRDP, nothing new (HTTP 304):
 ```
-parent: repo_try   rsync=R repo_id=12 stage=rrdp notify=N rrdp_id=13 channel=new
-http:   dns_start / dns_ok / conn_ok / tls_ok      (or nothing: connection reused)
-http:   http_req   rsync=R id=13 uri=N ip=... reused=0|1
-http:   http_hdr   ... (one per header line)
-http:   http_done  rsync=R id=13 uri=N status=304 ...
+parent: repo_try    rsync=R repo_id=12 stage=rrdp notify=N rrdp_id=13 channel=new
+http:   dns_start / dns_ok / conn_ok / tls_ok        (absent when a connection is reused)
+http:   http_req    rsync=R id=13 uri=N ip=... reused=0|1
+http:   http_hdr    ... (one per response header line)
+http:   http_done   rsync=R id=13 uri=N status=304 ...
 rrdp:   rrdp_decide rsync=R id=13 notify=N decision=notification_not_modified reason=http_304
-rrdp:   rrdp_end   rsync=R id=13 notify=N result=ok serial=... method=notification_not_modified
-parent: repo_end   rsync=R repo_id=12 stage=rrdp result=ok dur_us=...
+rrdp:   rrdp_end    rsync=R id=13 notify=N result=ok serial=... method=notification_not_modified
+parent: repo_end    rsync=R repo_id=12 stage=rrdp result=ok dur_us=...
 ```
 
-RRDP fails, rsync is tried, then the cache is used:
+RRDP fails, rsync is tried and fails too, the cache is used:
 ```
 parent: repo_try  ... stage=rrdp ... channel=new
 rrdp:   rrdp_end  ... result=fail ... err="..."
@@ -131,290 +186,309 @@ parent: repo_try  ... stage=cache
 
 ---
 
-## 5. Events
+## 6. Events
 
-### 5.1 Run (parent)
+### 6.1 Run (parent)
 
-**`run_start`**: once, just before the main loop.
+**`run_start`**: once, when the run starts. Records the environment the log was
+made in.
 
 | Field | Meaning |
 |---|---|
-| `version` | rpki-client version (`RPKI_VERSION`) |
-| `commit` | `git describe --always --dirty` at build time, `unknown` if not built from git |
-| `argv` | Command line; home directory replaced by `~` (also the `SUDO_USER` home) |
-| `rsync_prog`, `rsync_version` | rsync program and the first line of its `--version` |
-| `ipv4_route`, `ipv6_route` | 1 if the kernel has a route to 8.8.8.8 / 2001:4860:4860::8888 (UDP `connect()`, nothing sent) |
-| `resolvers` | `nameserver` entries of `/etc/resolv.conf`, comma separated |
-| `nca_history`, `nca_entries` | Whether `.nca_history` was found and how many entries were read |
-| `timeout`, `repo_timeout`, `deadline_s` | `-s` value, per-repository timeout, seconds until the sync deadline (0 = none) |
+| `version` | rpki-client version |
+| `commit` | Git commit of the source it was built from (`git describe` format), `unknown` if not built from git |
+| `argv` | Command line. The home directory is replaced by `~` (also the original user's home when run with sudo) |
+| `rsync_prog`, `rsync_version` | The rsync program used and its version (first line of `--version`) |
+| `ipv4_route`, `ipv6_route` | 1 if this machine has a route to the IPv4 / IPv6 internet. Only the routing table is checked; nothing is sent |
+| `resolvers` | DNS resolvers in use (`nameserver` lines of `/etc/resolv.conf`, comma separated) |
+| `nca_history`, `nca_entries` | Whether the backoff history file (section 6.3) existed, and how many CAs it held |
+| `timeout`, `repo_timeout`, `deadline_s` | Time limit of the whole run (`-s`), time limit of one repository, seconds until the sync deadline (0 = none) |
 
-**`run_end`**: once, just before the stdout summary. It carries every value
-of the summary (`roas`, `roas_fail`, `roas_invalid`, `certs`, `certs_invalid`,
+**`run_end`**: once, just before the stdout summary. It carries every value of the
+summary (`roas`, `roas_fail`, `roas_invalid`, `certs`, `certs_invalid`,
 `certs_nonfunc`, `certs_deferred`, `mfts`, `mfts_fail`, `mfts_gap`, `crls`,
-`repos`, `new_files`, `del_files`, `vrps`, `vrps_uniqs`, the CCR hashes, ...).
-It also has:
+`repos`, `new_files`, `del_files`, `vrps`, `vrps_uniqs`, the CCR hashes, ...),
+plus:
 - `elapsed_us`: time since `run_start`.
-- `rc`: the exit code.
-- `nofetch_reason`: `none`, `repo_limit` or `deadline`.
+- `rc`: rpki-client's exit code.
+- `nofetch_reason`: why fetching was stopped during the run, if it was: `none`,
+  `repo_limit` or `deadline` (section 6.2).
 
-A run killed by the hard timeout ("excessive runtime") has no `run_end`.
+A run killed for exceeding its time limit ("excessive runtime") has no `run_end`.
 
-### 5.2 Repository stages (parent)
+### 6.2 Repository stages (parent)
 
-**`repo_try`**: a repository starts a stage. Common fields: `rsync`, `repo_id`,
-`stage`.
+**`repo_try`**: a repository starts a stage (section 1.2). Common fields:
+`rsync`, `repo_id`, `stage`.
 
 | `stage` | Extra fields | When |
 |---|---|---|
-| `ta` | `ta_id`, `channel=new` | Fetching a trust anchor certificate |
-| `rrdp` | `notify`, `rrdp_id`, `channel` | The CA has a notify URI |
-| `rsync` | `rsync_id`, `channel` | No notify URI, or fallback after RRDP failed |
-| `cache` | `reason=noop\|repo_limit\|deadline`, or no reason | No fetch; the validated cache is used |
+| `ta` | `ta_id`, `channel=new` | Fetching a TA certificate |
+| `rrdp` | `notify`, `rrdp_id`, `channel` | The repository has a notify URI |
+| `rsync` | `rsync_id`, `channel` | No notify URI, or after RRDP failed |
+| `cache` | `reason` (may be absent) | Using the cache without fetching |
 
-The `channel` field takes one of these values:
-- `new`: this repository caused the fetch.
-- `loading`: it joined a fetch that is still running.
-- `done` / `failed`: it joined a fetch that already finished.
+`channel` says how the repository relates to the fetch (section 1.3):
+- `new`: this repository started the fetch. Only then is there network traffic.
+- `loading`: it joined a fetch that another repository started and that is still
+  running.
+- `done` / `failed`: it joined a fetch that already succeeded / failed, and gets
+  the result at once.
 
-Only `channel=new` starts network activity. Every channel is fetched at most
-once per run, and the whole RRDP channel is synced at once.
-
-`stage=cache` without a reason follows a failed stage.
+The `reason` of `stage=cache`:
+- `noop`: the `-n` option (use the cache, fetch nothing).
+- `repo_limit`: too many repositories under one TAL (1000); no more fetching after
+  that.
+- `deadline`: the sync deadline of the run has passed.
+- absent: the earlier stages (RRDP, rsync) failed.
 
 **`repo_end`**: the stage ended.
-- `result=ok|fail`.
-- `dur_us`: 0 if the repository joined a channel that had already ended.
-- `file_failed=1`: RRDP finished but a file could not be written. rpki-client 9.9
-  then warns about a fallback to rsync that it does not perform. The repository
-  is served from the cache.
+- `result=ok|fail`: the result this repository got. A joined repository gets the
+  result of the fetch it joined.
+- `dur_us`: time the stage took; 0 if it joined a fetch that had already ended.
+- `file_failed=1`: the RRDP fetch finished but a downloaded file could not be
+  written to disk. rpki-client 9.9 then warns that it falls back to rsync, but it
+  does not; the repository is served from the cache.
 
-`result` is the state of the channel, so a joined repository gets the result of
-the channel it joined.
+### 6.3 Non-functional CA backoff (parent)
 
-### 5.3 Non-functional CA backoff (parent)
+A **non-functional CA** is a CA that has not produced a single valid manifest,
+which usually means its PP is broken. rpki-client 9.9 does not fetch such CAs
+every run but retries them at intervals (backoff). The history is kept in the
+file `.nca_history` in the cache directory.
 
 **`nca`**: fields `rsync`, `notify`, `ca` (CA certificate path), `action`.
-`first`, `defer`, `retry` and `recovered` also have `since`, `attempts` and
-`last_attempt` (for `first`: `since` is this run and `attempts=1`). `forced=1`
-is added with `-N`.
+`first`, `defer`, `retry` and `recovered` also have `since` (when it became
+non-functional), `attempts` and `last_attempt`. For `first`, `since` is this run
+and `attempts=1`. `forced=1` is added with `-N`.
 
 | `action` | Meaning |
 |---|---|
-| `skiplist` / `not_shortlisted` | The repository was not fetched because of `-S` / `-H` |
-| `defer` | The CA is in the backoff history and its retry time has not come: **no fetch, so the PP has no `repo_try` at all** |
-| `retry` | In the history, retried this run |
-| `recovered` | In the history, has a valid manifest again |
+| `skiplist` / `not_shortlisted` | Not fetched because of the `-S` / `-H` option |
+| `defer` | In backoff, not fetched this run. **So this PP has no `repo_try` at all** |
+| `retry` | In backoff, but retried this run |
+| `recovered` | Was in backoff, has a valid manifest again |
 | `first` | Became non-functional this run (logged at the end of the run) |
 
-The backoff history is `<cache>/.nca_history`. The retry decision
-(`nca_decide_retry()` in `nca.c`) is:
+Whether a CA is retried is decided per CA:
 - The first 3 attempts are made in a row.
-- During the first 24 hours, a retry happens whenever 90 minutes have passed
-  since the last attempt. There is no randomness in this step.
-- Otherwise each run flips a coin and defers with 50% probability. If it does
-  not defer, it retries only when 24 hours have passed since the CA became
-  non-functional and more than a day has passed since the last attempt.
+- During the first 24 hours after it became non-functional, it is retried when 90
+  minutes have passed since the last attempt.
+- After that, each run defers it with 50% probability, and even when not deferred
+  it is retried only if more than a day has passed since the last attempt.
 
-This decision is made per CA when the history is loaded. Then
-`ncas_plan_retries()` batches the retries: when one CA is due, every other CA in
-the history with the same rsync base URI, or (with RRDP on) the same notify URI,
-is retried in the same run, even if its own decision was to defer.
+When one CA is due, every other non-functional CA with the same rsync base URI or
+(with RRDP on) the same notify URI is retried in the same run.
 
-So a single non-functional CA is retried about once a day after the first day,
-on a run picked at random. A PP with several non-functional CAs is retried
+As a result, a PP with a single non-functional CA is retried about once a day
+after the first day, on a run picked at random. A PP with several is retried
 whenever any one of them is due, i.e. more often, and `nca action=retry` can
 appear for a CA that did not meet the one-day condition itself.
 
-A broken PP can therefore disappear from `repo_try` for hours. Look for its
-`nca action=defer` lines instead. Note that `-N` is buggy in 9.9: it does not
-actually force the retry.
+A broken PP can therefore be missing from `repo_try` for hours to a day. Look for
+its `nca action=defer` lines instead. Note that `-N` (retry all non-functional
+CAs) is buggy in 9.9 and does not actually force the retry.
 
-### 5.4 HTTP (http)
+### 6.4 HTTP (http)
 
-Every line starts with `rsync=`, `id=` and `uri=` for the request.
+Every line starts with `rsync=`, `id=` (the fetch that sent the request) and
+`uri=` (the requested URI).
 
 | Event | Fields | Notes |
 |---|---|---|
-| `dns_start` | `host`, `port` | `getaddrinfo()` is blocking and stalls the whole http process |
-| `dns_ok` | `host`, `port`, `addrs` (comma separated, resolver order), `truncated=1`, `dur_us` | |
-| `dns_fail` | `err_code`, `err` (`gai_strerror`), `dur_us` | |
-| `conn_ok` / `conn_fail` | `ip`, `dur_us`, `err` | One per address tried; the next address is tried after a failure |
-| `tls_ok` / `tls_fail` | `ip`, `dur_us`, `err` | A TLS failure does **not** move on to the next address |
-| `http_req` | `ip`, `reused=0\|1` | Request sent. `reused=1` means an idle keep-alive connection was used, with no DNS/connect/TLS lines before it |
-| `http_hdr` | `line`, `truncated=1` | Status line and every header line of every response (including 3xx and 304), cut at 2048 bytes |
-| `http_done` | `status`, `bytes`, `wire_bytes`, `total_us`, `xfer_us`, `sha256` (2xx only), `location` (3xx only) | `total_us` counts from when the request left the queue; `xfer_us` counts from `http_req` and is absent if the request was never sent |
-| `http_fail` | `stage`, `tried` (connect only), `err`, `total_us`, `xfer_us` | See below |
+| `dns_start` | `host`, `port` | Name lookup starts. The whole http process waits during the lookup |
+| `dns_ok` | `host`, `port`, `addrs` (resolver order, comma separated), `truncated=1`, `dur_us` | Lookup succeeded |
+| `dns_fail` | `err_code`, `err`, `dur_us` | Lookup failed |
+| `conn_ok` / `conn_fail` | `ip`, `dur_us`, `err` | One TCP connect result per address. After a failure the next address is tried |
+| `tls_ok` / `tls_fail` | `ip`, `dur_us`, `err` | TLS result. After a TLS failure the next address is **not** tried |
+| `http_req` | `ip`, `reused=0\|1` | Request sent. `reused=1` means a connection from an earlier request was reused, so there are no DNS, connect or TLS lines before it |
+| `http_hdr` | `line`, `truncated=1` | One per status line and header line of every response, including 3xx and 304. Cut at 2048 bytes |
+| `http_done` | `status`, `bytes`, `wire_bytes`, `total_us`, `xfer_us`, `sha256` (2xx only), `location` (3xx only) | Response received. `total_us` counts from when the request left the queue, `xfer_us` from `http_req` |
+| `http_fail` | `stage`, `tried`, `err`, `total_us`, `xfer_us` | Request failed, see below |
 
-`http_fail` has one of these `stage` values: `dns`, `connect`, `tls`, `timeout`,
-`read`, `write`, `parse`, `status`, `redirect`, `inflate`, `size`, `output`,
-`proxy`, `uri`, `unknown`.
-- `connect` and `tls` carry no `err`. The reasons are in the `conn_fail` /
-  `tls_fail` lines of the same request.
-- `unknown` means a failure path that the logging does not cover. Please report it.
+The `stage` of `http_fail` says where it failed: `dns`, `connect`, `tls`,
+`timeout`, `read`, `write`, `parse` (reading the response), `status` (unexpected
+status code), `redirect`, `inflate` (decompression), `size` (too large), `output`
+(writing the file), `proxy`, `uri`, `unknown`.
+- `connect` and `tls` have no `err`; the reasons are in the `conn_fail` /
+  `tls_fail` lines of the same request, per address. `connect` has `tried`, the
+  number of addresses tried.
+- `xfer_us` is absent if the request was never sent.
+- `unknown` means a failure the logging could not classify. Please report it.
 
-Redirects are followed only within the same origin, up to 11 hops (the check is
-`redirect_loop++ > 10`). Each hop
-gets its own `http_hdr` lines and an `http_done` with `location`, and the next
-request keeps the same `id`.
+Redirects are followed only within the same origin (scheme, host, port), up to 11
+hops. Each hop has its own `http_hdr` lines and an `http_done` with `location`,
+and the next request keeps the same `id`.
 
-### 5.5 RRDP (rrdp)
+### 6.5 RRDP (rrdp)
 
-Every line starts with `rsync=` (the PP that created the channel), `id=` and
-`notify=`.
+Every line starts with `rsync=` (the PP of the repository that started this RRDP
+fetch), `id=` and `notify=`.
 
-| Event | Fields |
-|---|---|
-| `rrdp_notif` | Notification as received: `session`, `serial`, `deltas`, `delta_min`, `delta_max`; local state: `local_session`, `local_serial` |
-| `rrdp_decide` | `decision`, `reason`, and for deltas `from`, `to`, `count`; `serial_decreased=1` if the serial went backwards |
-| `rrdp_fallback` | A delta failed within this sync, so the snapshot is tried next: `failed_serial`, `err` |
-| `rrdp_end` | `result=ok\|fail`, `serial`, `method` (`notification_not_modified`, `snapshot`, `delta`, or the failed task), `err`, `aborted=1` if the parent cancelled it |
+| Event | Fields | Notes |
+|---|---|---|
+| `rrdp_notif` | `session`, `serial`, `deltas`, `delta_min`, `delta_max`, `local_session`, `local_serial` | The notification received (first five) and the state in the cache (last two) |
+| `rrdp_decide` | `decision`, `reason`, for deltas `from`, `to`, `count`, `serial_decreased=1` | What to download. `serial_decreased=1` if the serial went backwards |
+| `rrdp_fallback` | `failed_serial`, `err` | A delta failed within this fetch, so the snapshot is downloaded instead |
+| `rrdp_end` | `result=ok\|fail`, `serial`, `method`, `err`, `aborted=1` | Fetch ended. `method` is the last thing done (`notification_not_modified`, `snapshot`, `delta`, ...). `aborted=1` if the parent cancelled it |
 
-`decision` takes these values:
+`decision`:
 - `up_to_date`: the notification was downloaded but nothing changed.
-- `notification_not_modified`: HTTP 304, so the notification was not parsed.
-- `snapshot`.
-- `delta`.
+- `notification_not_modified`: the server answered HTTP 304, so no notification
+  was downloaded.
+- `snapshot`: download everything again.
+- `delta`: download only the changes.
 
-`reason` takes these values:
-- Leading to `snapshot`: `new_session`, `zero_serial`, `delta_check_failed`
-  (RFC 9697 desynchronisation), `too_many_deltas`, `no_deltas`, `first_delta_gap`.
+`reason`:
+- Leading to `snapshot`: `new_session` (the session changed), `zero_serial`,
+  `delta_check_failed` (cache and server found out of sync, RFC 9697),
+  `too_many_deltas`, `no_deltas`, `first_delta_gap` (a needed delta is not in the
+  notification).
 - Leading to `up_to_date` or `delta`: `same_serial`, `ahead_within_2`, `delta_ok`.
 - Leading to `notification_not_modified`: `http_304`.
 
-`rrdp_fallback` is not the fallback to rsync. That one shows up in the parent's
-`repo_try stage=rsync`.
+`rrdp_fallback` is not the fallback to rsync. It is downloading the snapshot
+instead of deltas within the same RRDP fetch. The fallback to rsync shows up in
+the parent's `repo_try stage=rsync`.
 
-### 5.6 rsync (rsync)
+### 6.6 rsync (rsync)
 
-Every line starts with `rsync=` (base of `uri`), `id=` and `uri=`. Usually
-`uri` = `rsync`; for a TA fetched over rsync, `uri` is the `.cer` file. The
-external rsync is run unchanged:
-`-rtO --contimeout=15 --timeout=30 ... [--compare-dest]`.
+Every line starts with `rsync=`, `id=` and `uri=` (the URI given to rsync). When
+fetching a repository, `uri` equals `rsync`. Only when a TA is fetched with rsync
+is `uri` the TA certificate file and `rsync` its base URI.
+
+rpki-client runs the external rsync program with its usual arguments (15 s
+connect timeout, 30 s I/O timeout).
 
 | Event | Fields | Notes |
 |---|---|---|
-| `rsync_queue` | `compare=0\|1` | Request received. `compare=1`: the parent asked for `--compare-dest` against the validated cache. Always 1 for a repository, 0 for a TA fetch |
-| `rsync_start` | `wait_us` | Child started. At most 16 run at the same time; `wait_us` > 0 only when that limit was reached |
-| `rsync_stderr` | `line` | One line per line the child wrote to stderr; the same line still goes to stderr as before |
-| `rsync_end` | `result`, `exit` or `signal`, `aborted=1`, `dur_us` | `aborted=1`: the parent sent SIGTERM (per-repository timeout or deadline); rsync then exits with 20 |
-| `rsync_cancel` | `wait_us` | Cancelled before it started; no child was run |
+| `rsync_queue` | `compare=0\|1` | Request received. `compare=1` asks rsync to compare with the validated cache and fetch only changed files: always 1 for a repository, 0 for a TA |
+| `rsync_start` | `wait_us` | rsync started. At most 16 run at the same time; `wait_us` is above 0 only when it had to wait for that limit |
+| `rsync_stderr` | `line` | One per line rsync wrote to its error output. The same line still goes to stderr as before |
+| `rsync_end` | `result`, `exit` or `signal`, `aborted=1`, `dur_us` | rsync finished. `aborted=1` if the parent stopped it (repository time limit or deadline); rsync then exits with 20 |
+| `rsync_cancel` | `wait_us` | Cancelled before it started; rsync was never run |
 
 Each `rsync_queue` has exactly one `rsync_end` or `rsync_cancel`. All
-`rsync_stderr` lines of a child come before its `rsync_end`.
+`rsync_stderr` lines of one rsync come before its `rsync_end`.
 
-Common exit codes:
-- 5: protocol start failed, e.g. unknown module.
-- 10: socket I/O, e.g. connection refused or a DNS failure.
-- 23 / 24: partial transfer.
-- 30: I/O timeout.
+Common `exit` values:
+- 5: could not start the protocol with the server (e.g. unknown module).
+- 10: socket I/O error (e.g. connection refused, DNS failure).
+- 23 / 24: only some files were transferred.
+- 30: no response during the transfer.
 - 35: connect timeout.
 
-On exit 35, rsync gives up on the first address that times out and does not
-try the rest. The address is not printed.
+With `exit=35`, rsync gives up at the first address that does not answer and does
+not try the remaining addresses. It does not print that address either.
 
-### 5.7 Objects (parent)
+### 6.7 Objects (parent)
 
-**`obj_invalid`**: one line each time a failure counter is increased. Fields:
-`rsync`, `notify`, `tal`, `type` (`cer`, `mft`, `crl`, `roa`, `aspa`, `spl`,
-`tak`, ...), `kind`, `file`.
+**`obj_invalid`**: one line per object that failed validation. Fields: `rsync`,
+`notify`, `tal`, `type` (`cer`, `mft`, `crl`, `roa`, `aspa`, `spl`, `tak`, ...),
+`kind`, `file`.
 
-| `kind` | Counter |
+| `kind` | Meaning |
 |---|---|
-| `fail` | Rejected (parse, signature/chain, manifest checks, uncovered resources of a certificate) |
-| `invalid` | ROA/ASPA/SPL with resources not covered by the issuer |
-| `gap` | Manifest number gap (the manifest itself is used) |
-| `nonfunc` | CA without a valid manifest (one line per CA) |
-| `deferred` | Non-functional CA whose sync was deferred by the backoff (a subset of `nonfunc` in the counters) |
+| `fail` | Rejected (parse error, signature or certificate chain error, manifest check failed, CA certificate resources outside its issuer's, ...) |
+| `invalid` | ROA/ASPA/SPL with resources outside its issuer's |
+| `gap` | Manifest number skipped (the manifest itself is used) |
+| `nonfunc` | Non-functional CA (section 6.3), one line per CA |
+| `deferred` | Non-functional CA whose fetch was deferred by the backoff. Also counted in `nonfunc` in the summary |
 
-The reason is not in the line, because the parser process does not pass it to
-the parent. The parser's ordinary warning on stderr contains the same file path,
-so join on `file` to get the reason. In tests this joined for 100% of `fail` and
-`gap` lines. `nonfunc` lines from `nca first` and `deferred` lines have no
-warning in the original output.
+The reason is not in the line, because validation happens in the parser, which
+does not pass the reason on. The parser's original warning on stderr contains the
+same file path, so join on `file` to get the reason. In tests this worked for 100%
+of `fail` and `gap` lines. `nonfunc` lines of CAs that became non-functional this
+run and `deferred` lines have no warning in the original output.
 
 **`obj_expiring`**: a valid object close to its expiry. Fields: `rsync`,
-`notify`, `tal`, `type`, `field`, `at`, `left_s`, `file`.
+`notify`, `tal`, `type`, `field`, `at` (expiry time), `left_s` (seconds left),
+`file`.
 
 | `type` / `field` | Logged when | Extra fields |
 |---|---|---|
-| `mft` / `nextupdate` | `left_s` ≤ 4 h (`RP_MFT_EXPIRING_S`) | `this_update`, `validity_s`, `left_ratio` (= `left_s / validity_s`) |
-| `cer` / `notafter` | `left_s` ≤ 7 days (`RP_CERT_EXPIRING_S`) | |
+| `mft` / `nextupdate` | 4 hours or less until the manifest's nextUpdate | `this_update`, `validity_s` (validity period), `left_ratio` (= `left_s / validity_s`) |
+| `cer` / `notafter` | 7 days or less until the certificate's notAfter | |
 
-The threshold is time left, so a CA with a short manifest validity (e.g. 6 h)
-shows up in normal operation. To tell "about to expire" from "the CA or the fetch
-is behind its usual cycle", use `left_ratio`. Most manifests are valid for 24 h
-and are normally fetched with `left_ratio` above about 0.3.
+The threshold is time left, so a CA with a short manifest validity (e.g. 6 hours)
+shows up in normal operation. To tell "about to expire" from "the CA is late with
+its new manifest, or the RP cannot fetch the new one", use `left_ratio`. Most
+manifests are valid for 24 hours and are normally fetched with `left_ratio` above
+about 0.3.
 
-Now is rpki-client's evaluation time. ROA/ASPA expiry and CRL nextUpdate are
-not logged; they follow the CRL cycle and the manifest line covers that CA.
+"Now" is the time rpki-client validates against. ROA/ASPA expiry and CRL
+nextUpdate are not logged: both follow the CRL cycle, and the manifest line
+already shows the state of that CA.
 
-**`repo_stats`**: one line per repository and TAL, at the end of the run.
-- Prefix fields: `rsync`, `notify`, `tal`, `repo_id`.
+**`repo_stats`**: one line per repository and TAL at the end of the run. A
+repository reached from several TALs has one line per TAL.
+- Prefix: `rsync`, `notify`, `tal`, `repo_id`.
 - Object counts: every counter of the summary, per repository and TAL.
 - Repository-wide values, repeated on each TAL line: `new_files`, `del_files`,
   `extra_files`, `del_extra_files`, `sync_us`.
-- `mft_min_left_s`: the smallest manifest `left_s`, or -1 if there was none.
+- `mft_min_left_s`: the smallest manifest `left_s` of this repository, -1 if it
+  had none.
 
-A repository with no TAL statistics gets one line with `tal=""`.
+A repository with no per-TAL statistics gets one line with `tal=""`.
 
 ---
 
-## 6. Invariants
+## 7. Invariants
 
-These hold in every complete run, i.e. one that has a `run_end`. They were
-tested with check scripts that are not in this repository yet.
+These hold in every run that has a `run_end`, i.e. every run that finished. Use
+them to check that a log was not cut or mixed up. They were tested with check
+scripts that are not in this repository yet.
 
 - Every `repo_try` with a stage other than `cache` is followed by exactly one
-  `repo_end` for the same `repo_id`.
-- Each `repo_try ... channel=new` with `rrdp_id` / `rsync_id` / `ta_id` = X
-  matches `(rsync, id=X)` lines of the `rrdp`, `rsync` or `http` process.
-- `rrdp_end result` equals the `repo_end result` of the repository that created
-  the channel (unless `file_failed=1`).
-- Each `rsync_queue` has exactly one `rsync_end` or `rsync_cancel`. `rsync_end
-  result` equals `repo_end stage=rsync result`.
-- The sums of `repo_stats` over all lines (repository-wide fields once per
-  `repo_id`) equal `run_end`. There is one exception: `del_files` and
-  `del_extra_files` can be **smaller**. Files that belong to no repository are
-  removed in the cleanup and counted only globally.
+  `repo_end` with the same `repo_id`.
+- A `repo_try` with `channel=new` and `rrdp_id` / `rsync_id` / `ta_id` = X
+  matches the `(rsync, id=X)` lines of `rrdp`, `rsync` and `http`.
+- `rrdp_end result` equals the `repo_end result` of the repository that started
+  the fetch (except with `file_failed=1`).
+- Each `rsync_queue` has exactly one `rsync_end` or `rsync_cancel`, and
+  `rsync_end result` equals `repo_end stage=rsync result`.
+- The sum over all `repo_stats` lines equals `run_end`; add repository-wide
+  values once per `repo_id`. Exception: `del_files` and `del_extra_files` can be
+  **smaller** than `run_end`, because files that belong to no repository and are
+  removed in the cleanup count only in the global total.
 - `obj_invalid` lines counted per `(rsync, notify, tal, type, kind)` equal the
-  `repo_stats` counters of the same key. A `kind=deferred` line counts in both
+  `repo_stats` counters of the same key. A `deferred` line counts in both
   `certs_nonfunc` and `certs_deferred`, so `certs_nonfunc` = `nonfunc` lines +
-  `deferred` lines. Keep `notify` in the key: one rsync base can have several
-  notify URIs (e.g. amazonaws).
+  `deferred` lines. Keep `notify` in the key: one rsync URI can have several
+  notify URIs.
 - The number of distinct `repo_id` values in `repo_try` equals the
   `Repositories:` total of the summary (`repos` in `run_end`).
 
 ---
 
-## 7. Known limitations
+## 8. Known limitations
 
-- **External rsync is a black box.** There is no connected IP, no transfer size,
-  and no per-file information. Getting them would need different rsync
-  arguments (`--stats`) or outside tracing (section 9).
-- **DNS** is only what `getaddrinfo()` returns: no resolver queries, no TTLs, no
-  CNAME chain.
-- **IPv6**: check `ipv6_route` in `run_start`. Without a route, IPv6 addresses
-  fail at once with `ENETUNREACH`, and the next address is tried.
-- **Timing**: `wire_bytes` excludes headers and TLS. `dur_us` of joined
-  repositories is 0.
-- **Ids are per run.** Never compare `id` or `repo_id` across runs.
-- **Backoff hides PPs**, see section 5.3.
-- Lines over the limits are cut and end in `...` or carry `truncated=1`.
-- The log is about 1 MB for `ripe.tal`. Most of it is `http_hdr`.
+- **External rsync is a black box.** There is no connected IP, no transfer size
+  and no per-file information. Getting them needs different rsync arguments
+  (`--stats`) or outside observation (section 10).
+- **DNS** is only the address list the operating system returns: no queries to
+  the resolver, no TTLs, no CNAME chain.
+- **IPv6**: check `ipv6_route` in `run_start`. Without a route, IPv6 addresses fail
+  at once and the next address is tried.
+- **Time and size**: `wire_bytes` excludes headers and TLS. `dur_us` of a
+  repository that joined an already finished fetch is 0.
+- **Numbers are per run.** Never compare `id` or `repo_id` across runs.
+- **The backoff can hide PPs**, see section 6.3.
+- Values over the limits are cut and end in `...` or carry `truncated=1`.
+- A run with only `ripe.tal` writes about 1 MB of log, mostly `http_hdr`.
 
 ---
 
-## 8. Sharing
+## 9. Sharing
 
-Values that may identify the person or machine that made the log are left out:
+Values that could identify the person or machine that made the log are left out:
 - the user name and home directory (shown as `~` in `argv`);
 - the host name.
 
-The `resolvers` field and the `ip` fields can show the network the log was made
-from. Check them before sharing.
+The `resolvers` and `ip` fields can show the network the log was made from.
+Check them before sharing.
 
-Some fields contain whatever the servers sent, and may need to be masked before
-the log is shared:
+Some fields hold whatever the servers sent and may need masking before sharing:
 - `http_hdr` lines with `Set-Cookie` (e.g. Cloudflare `__cf_bm`, load balancer
   cookies), `CF-Ray`, `X-Amz-Cf-Id`, `X-Request-Id`, `NEL` / `Report-To`.
 
@@ -422,12 +496,13 @@ Mask them in a copy and keep the original log.
 
 ---
 
-## 9. External observation (strace wrapper)
+## 10. External observation (strace wrapper)
 
-The external rsync is a black box to rpki-client (section 7). `tools/trace/`
-runs rpki-client under `strace(1)` and turns the system calls of the rsync
-children into RPLOG lines with proc `trace`: the DNS queries and every
-connected or timed-out address. rpki-client itself is not changed.
+The external rsync is a program rpki-client cannot see into (section 8).
+`tools/trace/` runs rpki-client under `strace(1)` and turns the DNS queries and
+connection attempts that rsync asks the operating system for into RPLOG-style
+lines (process name `trace`). They show which address rsync connected to and
+which one did not answer. rpki-client itself is not changed.
 
 ### Usage
 
@@ -436,52 +511,42 @@ tools/trace/rp-trace.sh <dir> -- <rpki-client arguments>
 tools/trace/strace2rplog.py [--merge] <dir>
 ```
 
-- `rp-trace.sh` runs `$RPKI_CLIENT` (default `src/rpki-client`) with the
-  arguments after `--`, under `strace -f -ff -ttt -qq -s 256 --seccomp-bpf`.
-  rpki-client's stdout and stderr go to `<dir>/rpki.out` and `<dir>/rpki.log`
-  as without the wrapper, the traces to `<dir>/st.<pid>`, the wall time of the
-  whole wrapper to `<dir>/trace.time`.
-- Traced system calls: `execve`, `clone`, `clone3`, `fork`, `vfork` (process
-  tree), `socket` (type of each descriptor), `connect`, `getsockopt`
-  (`SO_ERROR`, the result of a non-blocking connect), `sendto`, `sendmmsg`,
-  `recvfrom` (DNS). `poll` is not traced; strace always prints signals, so a
-  connect timeout is seen as `SIGALRM`.
-- `strace2rplog.py` writes `<dir>/trace.log`; with `--merge` also
-  `<dir>/merged.log`, the RPLOG lines of `rpki.log` and `trace.log` in timestamp
-  order. It prints a summary, which is also the last line of `trace.log`.
+- `rp-trace.sh` runs `$RPKI_CLIENT` (default `src/rpki-client`) with the arguments
+  after `--` under `strace`. rpki-client's stdout and stderr, with the same content
+  as usual, go to `<dir>/rpki.out` and `<dir>/rpki.log`. The traces go to
+  `<dir>/st.<pid>`, and the wall time of the whole wrapper to `<dir>/trace.time`.
+- `strace2rplog.py` writes `<dir>/trace.log`. With `--merge` it also writes
+  `<dir>/merged.log`, the RPLOG lines of `rpki.log` and `trace.log` in time order.
+  It prints a summary at the end and also writes it as the last line of
+  `trace.log`.
 
-### What rsync does (rsync 3.5.2, Linux, glibc)
+### How rsync connects (checked with rsync 3.5.2, Linux, glibc)
 
-1. `getaddrinfo()`: a UDP socket `connect`s to the resolver on port 53 and
-   sends the A and AAAA queries in one `sendmmsg`; the answers come with
-   `recvfrom`. With more than one address, glibc sorts them by `connect`ing a
-   UDP socket to each (no packet is sent); these probes are not attempts.
-2. For each address in order: a TCP socket, `alarm(contimeout)`, `O_NONBLOCK`,
-   `connect` returning `EINPROGRESS`, `poll` every 100 ms, then
-   `getsockopt(SO_ERROR)`: 0 means connected, an errno means refused and so on,
-   and rsync tries the next address. An error returned by `connect` itself
-   (e.g. `ENETUNREACH`) also moves on to the next address.
-3. When `SIGALRM` comes first, rsync exits with 35 at once: **the remaining
-   addresses are not tried.**
-4. A DNS failure ends with exit 10 before any TCP socket.
+1. It looks up the host name: it sends A and AAAA queries to the resolver (port
+   53) and reads the answers. With more than one address, the operating system
+   checks a route to each address to sort them. This check sends nothing and is
+   not a connection attempt.
+2. It tries the addresses in order. It asks for a connection and waits up to the
+   connect timeout (15 s). If it connects, it uses that address; on an error such
+   as "refused" it moves on to the next address.
+3. If nothing answers within the timeout, rsync exits at once with `exit=35`.
+   **The remaining addresses are not tried.**
+4. If the lookup fails, it exits with `exit=10` without trying to connect.
 
 ### Lines
 
-Every line starts with `rsync=`, `id=` and `uri=`. `uri` is the first
-`rsync://` argument of the rsync command; `rsync` and `id` are taken from the
-`rsync_start` line of `rpki.log` with the same `uri` that is closest in time
-(when there is none, `id` is empty and `rsync` is the base of `uri`). Children
-that rsync forks belong to the same `uri`. The timestamp is the strace time of
-the first system call of the event, in the format of section 1, and strings are
-escaped as in section 1.
+Every line starts with `rsync=`, `id=` and `uri=`. `uri` is the `rsync://` URI
+given to rsync. `rsync` and `id` come from the `rsync_start` line in `rpki.log`
+with the same `uri` and the closest time (if none is found, `id` is empty and
+`rsync` is the base of `uri`). Time and string notation follow section 2.
 
 | Event | Fields | Notes |
 |---|---|---|
-| `rsync_connect` | `ip`, `port`, `family` (4 or 6), `result`, `dur_us`, `attempt`, `candidates`, `untried` | One line per TCP address, in the order tried. `result`: `ok`, `refused`, `unreachable`, `timeout` (`SIGALRM`), `aborted` (the parent's `SIGTERM` came first), `unknown`, or another errno name. `dur_us`: from `connect` to the result. `candidates`: addresses from the sort probe (1 without a probe). `untried`: on the last line when it did not succeed and addresses were left |
-| `rsync_dns` | `resolver`, `qname`, `qtype`, `rcode`, `answers`, `dur_us` | One line per query to port 53. `rcode`: `noerror`, `nxdomain`, `servfail`, ..., `noreply` when no answer was seen. `answers`: the answer count of the reply (CNAMEs count too). `dur_us`: from the query to its answer |
-| `trace_summary` | `rsync_procs`, `rsync_connect`, `rsync_dns`, `unparsed`, `no_rsync_start`, `rsync_no_uri`, `dns_tcp`, `dns_unreadable`, `other_lines` | Last line. `unparsed`: lines of rsync processes that were not understood (the first ones are printed). `rsync_no_uri`: rsync runs without an `rsync://` argument, e.g. `rsync --version` for `run_start`. `other_lines`: trace lines of the rpki-client processes, not looked at |
+| `rsync_connect` | `ip`, `port`, `family` (4 or 6), `result`, `dur_us`, `attempt`, `candidates`, `untried` | One line per address tried, in order. `result`: `ok`, `refused`, `unreachable`, `timeout` (no answer), `aborted` (the parent stopped it first), `unknown`, or another error name. `dur_us`: from the connect request to its result. `attempt`: which address this is. `candidates`: number of addresses found. `untried`: when the last attempt failed and addresses were left untried, how many |
+| `rsync_dns` | `resolver`, `qname`, `qtype`, `rcode`, `answers`, `dur_us` | One line per query sent to a resolver. `rcode`: `noerror`, `nxdomain`, `servfail`, ..., or `noreply` if no answer was seen. `answers`: number of records in the answer (CNAMEs included). `dur_us`: from query to answer |
+| `trace_summary` | `rsync_procs`, `rsync_connect`, `rsync_dns`, `unparsed`, `no_rsync_start`, `rsync_no_uri`, `dns_tcp`, `dns_unreadable`, `other_lines` | Last line, conversion statistics. `unparsed`: lines that could not be read. `rsync_no_uri`: rsync runs without an `rsync://` URI (e.g. the version check) |
 
-Example (a timeout with an IPv6 address left):
+Example (two addresses, gave up at the first one that did not answer):
 
 ```
 RPLOG ... trace: rsync_dns rsync="rsync://rpki.example.net/repo" id=12 uri="rsync://rpki.example.net/repo" resolver=10.0.0.1 qname="rpki.example.net." qtype=A rcode=noerror answers=1 dur_us=52521
@@ -490,22 +555,38 @@ RPLOG ... trace: rsync_connect rsync="rsync://rpki.example.net/repo" id=12 uri="
 
 ### Known limitations
 
-- **Linux only**, needs `strace` with `--seccomp-bpf` (5.3 or newer).
-- **Load.** strace slows the rsync children down even when only a few system
-  calls are traced: the attached tracer alone (`-e trace=none`) made a local
-  rsync of 10 000 files take 10 s instead of 0.2–1.5 s, and a network rsync of
-  28 700 files used 11–12 s instead of 1.6 s system time. For a whole run the
-  network dominates: `ripe.tal` took 105 s with and 122 s without strace, with
-  about the same CPU time. A slower rsync can change what times out, so compare
-  runs with care.
-- **The sort probe** only exists when `getaddrinfo()` returned more than one
-  address; `candidates` is otherwise 1. Addresses that glibc drops (e.g. IPv6
-  without a route under `AI_ADDRCONFIG`) are not seen.
-- DNS over TCP (`dns_tcp`), `nscd` or `systemd-resolved` through a local socket
-  and answers longer than 256 bytes are not decoded.
-- `id` is matched by `uri` and time; two rsync runs of the same `uri` close
-  together may be swapped.
-- Another rsync (openrsync) or libc may use other system calls.
-- **Sharing**: `trace.log` and `merged.log` have no user names or home paths,
-  but `resolver` and `ip` show the network (section 8). The raw `st.<pid>`
-  files contain full paths and the environment size; do not share them.
+- **Linux only**, and needs a `strace` with `--seccomp-bpf` (5.3 or later).
+- **rsync gets slower.** Just attaching strace slows rsync down in proportion to
+  the number of files: a local copy of 10,000 files went from 0.2–1.5 s to 10 s,
+  and a network fetch of 28,700 files went from 1.6 s to 11–12 s of system time.
+  For a whole run the network dominates and the difference hardly shows
+  (`ripe.tal`: 105 s with strace, 122 s without, similar CPU time). A slower rsync
+  can hit time limits in different places, so do not use rsync times from a
+  strace run as measurements.
+- Addresses the operating system filters out beforehand (e.g. IPv6 without a
+  route) are not seen. With only one address, `candidates` is 1.
+- DNS over TCP, lookups through a local cache such as `nscd` or
+  `systemd-resolved`, and answers longer than 256 bytes are not read.
+- `id` is matched by `uri` and time. Two rsync runs for the same `uri` at almost
+  the same time could be swapped.
+- Another rsync (openrsync) or another libc may behave differently.
+- **Sharing**: `trace.log` and `merged.log` contain no user name or home path, but
+  `resolver` and `ip` show the network (section 9). The raw `st.<pid>` files
+  contain full paths; do not share them.
+
+---
+
+## Appendix: code locations (for developers)
+
+| What | Where |
+|---|---|
+| Writing lines and escaping strings | `rplog()`, `rplog_str()` in `src/main.c` |
+| Run, object and `nca` lines | `src/main.c` |
+| Registering repositories and stages (`repo_try`, `repo_end`, `repo_stats`, `obj_expiring`) | `repo_lookup()`, `ta_lookup()`, `repo_done()` etc. in `src/repo.c` |
+| Backoff decision | `nca_decide_retry()`, `ncas_plan_retries()` in `src/nca.c` |
+| HTTP | `src/http.c` |
+| RRDP | `src/rrdp.c`, `src/rrdp_notification.c` |
+| rsync | `src/rsync.c` |
+| Expiry thresholds | `RP_MFT_EXPIRING_S` (4 h), `RP_CERT_EXPIRING_S` (7 days) |
+| Length limits | URIs 512 bytes (`RPLOG_URI_MAX`), header lines 2048 bytes |
+| strace wrapper | `tools/trace/rp-trace.sh`, `tools/trace/strace2rplog.py` |
