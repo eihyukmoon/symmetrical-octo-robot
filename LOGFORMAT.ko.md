@@ -585,6 +585,45 @@ tools/trace/strace2rplog.py [--merge] <디렉터리>
   `<디렉터리>/merged.log`도 만듭니다. 끝에 요약을 출력하고, 같은 요약을
   `trace.log`의 마지막 줄로도 남깁니다.
 
+### 사용 예: rsync가 실패하는 PP 하나 진단하기
+
+예를 들어 `repo_try stage=rsync` 뒤에 `rsync_end ... exit=35`가 계속 나오는 PP가
+있고, 어느 주소에서 막히는지 알고 싶다고 해 보겠습니다.
+
+1. **준비.** strace를 설치하고(`sudo apt install strace`), rpki-client를 빌드해
+   둡니다(`src/rpki-client`).
+2. **캐시 복사본을 만듭니다.** 이 실행도 캐시와 백오프 이력(`.nca_history`)을
+   바꾸므로, 평소 측정에 쓰는 캐시는 건드리지 않는 게 좋습니다. 그 PP가 백오프로
+   미뤄져 있으면(`nca action=defer`) 복사본에서 `.nca_history`를 지웁니다.
+   ```
+   cp -a ~/rpki/cache /tmp/trace-cache
+   rm -f /tmp/trace-cache/.nca_history
+   ```
+3. **그 PP만 가져오도록 실행합니다.** `-H <호스트>`를 주면 그 호스트의 PP만
+   가져오므로 빨리 끝납니다. `-R`을 주면 RRDP를 건너뛰고 바로 rsync로 갑니다.
+   나머지 인자는 평소 실행과 같게 줍니다.
+   ```
+   tools/trace/rp-trace.sh /tmp/t1 -- -R -H krill.example.net -d /tmp/trace-cache -t ripe.tal /tmp/trace-out
+   ```
+   출력 디렉터리(`/tmp/t1`)는 실행마다 새로 정하세요. 이전 결과(`st.*`)가 있으면
+   실행하지 않습니다.
+4. **변환합니다.**
+   ```
+   tools/trace/strace2rplog.py --merge /tmp/t1
+   ```
+5. **읽습니다.**
+   ```
+   grep 'trace: rsync_' /tmp/t1/trace.log
+   ```
+   - `rsync_dns`: 어느 리졸버에 무엇을 물었고 주소가 몇 개 왔는지.
+   - `rsync_connect`: 주소마다 결과. `result=timeout untried=1`이면 첫 주소에서
+     응답이 없어 포기했고, 남은 주소 하나는 시도하지 않았다는 뜻입니다.
+   - 시각 순서로 다른 줄과 함께 보려면 `merged.log`에서 그 PP의 `rsync=` 값으로
+     grep하세요. `rsync_start`, `rsync_connect`, `rsync_stderr`, `rsync_end`가
+     이어서 보입니다.
+6. **정리합니다.** `st.<pid>` 파일에는 전체 경로가 들어 있으니 공유하지 말고,
+   다 봤으면 출력 디렉터리와 캐시 복사본을 지우세요.
+
 ### rsync가 연결하는 방식 (rsync 3.5.2, Linux, glibc에서 확인)
 
 1. 호스트 이름을 조회합니다. 리졸버(53번 포트)에 A와 AAAA 질의를 보내고 응답을
