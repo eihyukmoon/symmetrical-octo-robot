@@ -8,11 +8,11 @@ Reads <dir>/st.<pid> and <dir>/run.log, writes <dir>/trace.log and puts
 the same lines into run.log: the lines of run.log keep their order, each
 trace line goes before the first RPLOG line with a later time (after the
 lines with the same time; the other lines, stamped by rp-stamp.py, are
-not looked at), trace_summary at the end with the time of the line
-before it. Trace lines already in run.log (an earlier conversion) are
-replaced, so it can be run again as long as the st.* files are there.
-For a directory of the old rp-trace.sh (rpki.log, no run.log) only
-trace.log is written. Lines:
+not looked at). trace_summary is the last line of both files, also
+without trace lines, with the time of the last line of run.log (or of
+the last trace line if that is later). Trace lines already in run.log
+(an earlier conversion) are replaced, so it can be run again as long as
+the st.* files are there. Lines:
 
   rsync_connect rsync= id= uri= ip= port= family= result= dur_us=
                 attempt= candidates= [untried=]
@@ -28,6 +28,7 @@ import glob
 import os
 import re
 import sys
+import time
 from collections import defaultdict, OrderedDict
 
 RPLOG_URI_MAX = 512
@@ -241,38 +242,20 @@ def read_traces(d):
     return procs
 
 
-def log_path(d):
-    """run.log of rp-run.sh, else rpki.log of the old rp-trace.sh."""
-    path = os.path.join(d, 'run.log')
-    if os.path.exists(path):
-        return path
-    return os.path.join(d, 'rpki.log')
-
-
 def rsync_starts(d):
-    """rsync_start lines of the log: uri -> [(ts_us, rsync, id)]."""
+    """rsync_start lines of run.log: uri -> [(ts_us, rsync, id)]."""
     out = defaultdict(list)
     kv = re.compile(r'(\w+)=("(?:[^"\\]|\\.)*"|\S*)')
-    path = log_path(d)
+    path = os.path.join(d, 'run.log')
     if not os.path.exists(path):
         return out
-    run_log = path.endswith('run.log')
     for l in open(path, errors='replace'):
-        if ' rsync: rsync_start ' not in l:
+        # "<time> RPLOG rsync: rsync_start ..."
+        if ' rsync: rsync_start ' not in l or \
+                RPLOG_LINE.match(l.encode('utf-8', 'surrogateescape')) \
+                is None:
             continue
-        if run_log:
-            # run.log: "<time> RPLOG <proc>: ..."
-            if RPLOG_LINE.match(l.encode('utf-8', 'surrogateescape')) \
-                    is None:
-                continue
-            tm, _, _, rest = l.split(' ', 3)
-        else:
-            # rpki.log of rp-trace.sh: "RPLOG <time> <proc>: ...", also
-            # in the middle of a line
-            i = l.find('RPLOG ')
-            if i < 0:
-                continue
-            _, tm, _, rest = l[i:].split(' ', 3)
+        tm, _, _, rest = l.split(' ', 3)
         f = {k: v[1:-1] if v.startswith('"') else v
              for k, v in kv.findall(rest)}
         t = datetime.datetime.strptime(tm, '%Y-%m-%dT%H:%M:%S.%fZ')
@@ -329,8 +312,7 @@ class Converter:
         for root in roots:
             uris = [a for a in root.rsync_argv if a.startswith(b'rsync://')]
             if not uris:
-                # not a fetch, e.g. "rsync --version" for run_start
-                self.count['rsync_no_uri'] += 1
+                # not a fetch, e.g. "rsync --version"
                 for pid in self.tree(root.pid):
                     in_tree.add(pid)
                 continue
@@ -494,17 +476,19 @@ class Converter:
     def write(self):
         self.out.sort(key=lambda x: x[0])
         c = self.count
-        last = self.out[-1][0] if self.out else 0
         summ = ('trace_summary rsync_procs=%d rsync_connect=%d rsync_dns=%d '
-                'unparsed=%d no_rsync_start=%d rsync_no_uri=%d dns_tcp=%d '
+                'unparsed=%d no_rsync_start=%d dns_tcp=%d '
                 'dns_unreadable=%d other_lines=%d'
                 % (c['rsync_procs'], c['rsync_connect'], c['rsync_dns'],
                    len(self.unparsed), c['no_rsync_start'],
-                   c['rsync_no_uri'], c['dns_tcp'], c['dns_unreadable'],
-                   c['other_lines']))
-        if last:
-            t = '%d.%06d' % (last // 1000000, last % 1000000)
-            self.out.append((last, '%s RPLOG trace: %s' % (ts_iso(t), summ)))
+                   c['dns_tcp'], c['dns_unreadable'], c['other_lines']))
+        # time of the last line of run.log, or of the last trace line if
+        # that is later: the times stay in order
+        last = max(self.out[-1][0] if self.out else 0, run_log_last(self.d))
+        if not last:
+            last = time.time_ns() // 1000      # no time anywhere
+        t = '%d.%06d' % divmod(last, 1000000)
+        self.out.append((last, '%s RPLOG trace: %s' % (ts_iso(t), summ)))
         with open(os.path.join(self.d, 'trace.log'), 'w') as f:
             for _, l in self.out:
                 f.write(l + '\n')
@@ -522,15 +506,13 @@ class Converter:
         summ = [(us, l) for us, l in self.out
                 if ' trace: trace_summary ' in l]
         tmp = path + '.tmp'
-        k, last = 0, None
+        k = 0
         with open(path, 'rb') as f, open(tmp, 'wb') as o:
             for l in f:
                 m = RPLOG_LINE.match(l)
                 if m is not None and m.group(3) == b'trace':
                     continue        # from an earlier conversion
                 us = line_us(l)
-                if us is not None:
-                    last = us
                 # only the time of an RPLOG line places the trace lines:
                 # a stamped line has the time rp-stamp.py read it, later
                 # than when it was written; it stays where it is
@@ -542,14 +524,26 @@ class Converter:
                 o.write(l if l.endswith(b'\n') else l + b'\n')
             for _, t in trace[k:]:
                 o.write(t.encode('utf-8', 'surrogateescape') + b'\n')
-            for us, t in summ:
-                # time of the last line of run.log, or of the last
-                # trace line if that is later: the times stay in order
-                if last is not None and last > us:
-                    t = ts_iso('%d.%06d' % divmod(last, 1000000)) + \
-                        t[t.index(' RPLOG '):]
+            for _, t in summ:
                 o.write(t.encode('utf-8', 'surrogateescape') + b'\n')
         os.replace(tmp, path)
+
+
+def run_log_last(d):
+    """Time of the last line of run.log with a time (not a trace line of
+    an earlier conversion), 0 if there is none."""
+    last = 0
+    path = os.path.join(d, 'run.log')
+    if not os.path.exists(path):
+        return last
+    for l in open(path, 'rb'):
+        m = RPLOG_LINE.match(l)
+        if m is not None and m.group(3) == b'trace':
+            continue
+        us = line_us(l)
+        if us is not None:
+            last = us
+    return last
 
 
 def line_us(l):
