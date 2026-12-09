@@ -113,7 +113,7 @@ rpki-client는 일을 여러 프로세스에 나눠 맡깁니다. RPLOG 줄은 �
 mkdir -p ~/rpki/cache ~/rpki/out
 tools/rp-run.sh ~/rpki/logs/run1 -- -v -t ripe.tal -d ~/rpki/cache ~/rpki/out
 ```
-결과는 `~/rpki/logs/run1/run.log`와 `rpki.out`입니다. 로그 디렉터리는 실행마다 새로
+결과는 `~/rpki/logs/run1/run.log` 하나입니다. 로그 디렉터리는 실행마다 새로
 정하세요. 같은 캐시(`-d`)를 계속 쓰면 백오프 이력도 이어지므로(1.4절), 앞선 실행의
 영향을 받지 않는 실행이 필요하면 캐시 복사본에서 `.nca_history`를 지우고 돌리세요.
 
@@ -124,11 +124,13 @@ rpki-client는 이 스크립트로 실행합니다.
 tools/rp-run.sh [--strace] <디렉터리> -- <rpki-client 인자>
 ```
 - `$RPKI_CLIENT`(기본값 `src/rpki-client`)를 `--` 뒤의 인자로 실행합니다.
-- 결과는 두 파일입니다.
-  - `<디렉터리>/run.log`: rpki-client의 stderr 전체. RPLOG 줄과 원래 rpki-client
-    경고가 출력된 순서대로 들어 있습니다.
-  - `<디렉터리>/rpki.out`: rpki-client의 stdout(요약 등). 평소와 같습니다.
-- `run.log`에서 RPLOG가 아닌 줄(원래 경고)에는 맨 앞에 시각이 붙습니다. 형식은
+- 결과는 `<디렉터리>/run.log` 하나입니다.
+  - 앞부분은 rpki-client의 stderr 전체입니다. RPLOG 줄과 원래 rpki-client 경고가
+    출력된 순서대로 들어 있습니다.
+  - 맨 뒤에는 rpki-client의 stdout(요약)이 붙습니다. `run_end` 바로 다음의
+    `Processing time …`부터입니다. rpki-client가 끝난 뒤에 붙이므로 stderr 줄과
+    섞이지 않습니다.
+- `run.log`에서 RPLOG가 아닌 줄(원래 경고와 요약)에는 맨 앞에 시각이 붙습니다. 형식은
   RPLOG와 같은 UTC 마이크로초 시각이고, 그 뒤에 원래 줄이 그대로 옵니다. 이 시각은
   스크립트가 그 줄을 받은 시각이라, 실제 출력 시각보다 보통 수십 µs 늦습니다.
   ```
@@ -136,9 +138,10 @@ tools/rp-run.sh [--strace] <디렉터리> -- <rpki-client 인자>
   ```
 - 종료 코드는 rpki-client의 종료 코드입니다. 걸린 시간은 스크립트가 stderr에 한
   줄(`rp-run: rc=… elapsed_s=…`)로 알려 줍니다.
-- 디렉터리에 이미 `run.log`, `rpki.out`, `st.*` 중 하나라도 있으면 덮어쓰지 않고
+- 디렉터리에 이미 `run.log`나 `st.*`가 있으면 덮어쓰지 않고
   멈춥니다. 실행마다 새 디렉터리를 쓰세요.
-- `python3`가 없으면 시각을 붙이지 않고 stderr를 그대로 `run.log`에 씁니다.
+- `python3`가 없으면 시각을 붙이지 않고 stderr와 stdout을 그대로 `run.log`에 씁니다.
+- 중간에 끊으면(Ctrl-C 등) 요약은 `run.log`에 붙지 않습니다.
 - `run.log`의 첫 줄은 스크립트가 남기는 실행 정보입니다. rpki-client가 아니라
   스크립트가 쓰는 줄이라 프로세스 이름이 `rp-run`입니다.
   ```
@@ -574,7 +577,7 @@ TAL별 통계가 없는 저장소는 `tal=""`로 한 줄이 나옵니다.
   `repo_try stage=cache reason=deadline`이 있습니다.
 - `rsync_queue`마다 `rsync_end`나 `rsync_cancel`이 정확히 하나 있고,
   `rsync_end`의 `result`는 `repo_end stage=rsync`의 `result`와 같습니다.
-- 모든 `repo_stats` 줄을 더한 값은 stdout 요약의 해당 값과 같습니다. 저장소
+- 모든 `repo_stats` 줄을 더한 값은 `run.log` 끝 요약의 해당 값과 같습니다. 저장소
   단위 값은 `repo_id`마다 한 번만 더하세요. 예외로 `del_files`와
   `del_extra_files`는 요약보다 **작을 수 있습니다**. 어느 저장소에도 속하지 않는 파일을 정리하며
   지운 것은 전체 합계에만 들어가기 때문입니다.
@@ -651,9 +654,8 @@ DNS 질의와 연결 시도를 RPLOG 형식의 줄(프로세스 이름 `trace`)�
 tools/rp-run.sh --strace <디렉터리> -- <rpki-client 인자>
 ```
 
-- 결과는 `--strace` 없이 돌릴 때와 같은 두 파일(`run.log`, `rpki.out`)입니다.
-  변환한 줄(`rsync_dns`, `rsync_connect`)이 RPLOG 줄의 시각에 맞는 자리에 끼워져
-  있고(시각이 붙은 원래 경고는 기준으로 쓰지 않음), 맨 끝 줄은 변환 요약(`trace_summary`)입니다. 기존 줄의 순서는 바뀌지
+- 결과는 `--strace` 없이 돌릴 때와 같은 `run.log` 하나입니다. 변환한 줄(`rsync_dns`, `rsync_connect`)이 RPLOG 줄의 시각에 맞는 자리에 끼워져
+  있고(시각이 붙은 원래 경고는 기준으로 쓰지 않음), 맨 끝 줄은 stdout 요약 뒤의 변환 요약(`trace_summary`)입니다. 기존 줄의 순서는 바뀌지
   않습니다.
 - 추적 원본(`st.<pid>`)은 변환이 끝나면 지웁니다. 변환에 실패하거나 `python3`가
   없으면 원본을 남기고 경고만 합니다. 그때는 문제를 고친 뒤

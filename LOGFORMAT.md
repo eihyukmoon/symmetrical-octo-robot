@@ -113,7 +113,7 @@ From the top of the repository:
 mkdir -p ~/rpki/cache ~/rpki/out
 tools/rp-run.sh ~/rpki/logs/run1 -- -v -t ripe.tal -d ~/rpki/cache ~/rpki/out
 ```
-The result is `~/rpki/logs/run1/run.log` and `rpki.out`. Use a new log directory
+The result is one file, `~/rpki/logs/run1/run.log`. Use a new log directory
 for each run. Reusing the same cache (`-d`) also carries over the backoff history
 (section 1.4); for a run not affected by earlier ones, delete `.nca_history` in a
 copy of the cache.
@@ -125,11 +125,13 @@ Run rpki-client with this script:
 tools/rp-run.sh [--strace] <dir> -- <rpki-client arguments>
 ```
 - It runs `$RPKI_CLIENT` (default `src/rpki-client`) with the arguments after `--`.
-- The result is two files:
-  - `<dir>/run.log`: all of rpki-client's stderr, the RPLOG lines and the original
+- The result is one file, `<dir>/run.log`:
+  - First all of rpki-client's stderr, the RPLOG lines and the original
     rpki-client warnings in the order they were written.
-  - `<dir>/rpki.out`: rpki-client's stdout (summary etc.), as usual.
-- In `run.log`, lines that are not RPLOG (the original warnings) get a time in
+  - At the end rpki-client's stdout (the summary), from the `Processing time …`
+    right after `run_end`. It is added after rpki-client has exited, so it never
+    mixes with the stderr lines.
+- In `run.log`, lines that are not RPLOG (the original warnings and the summary) get a time in
   front: a UTC time with microseconds as in RPLOG, then the original line
   unchanged. It is the time the script received the line, usually some tens of
   µs after it was written.
@@ -138,9 +140,10 @@ tools/rp-run.sh [--strace] <dir> -- <rpki-client arguments>
   ```
 - The exit code is rpki-client's. The script prints the elapsed time as one line
   on its stderr (`rp-run: rc=… elapsed_s=…`).
-- If the directory already has `run.log`, `rpki.out` or `st.*`, it stops instead
+- If the directory already has `run.log` or `st.*`, it stops instead
   of overwriting. Use a new directory for each run.
-- Without `python3`, stderr goes to `run.log` unchanged, without times.
+- Without `python3`, stderr and stdout go to `run.log` unchanged, without times.
+- If the run is interrupted (Ctrl-C etc.), the summary is not added to `run.log`.
 - The first line of `run.log` is run information written by the script, not by
   rpki-client, so its process name is `rp-run`:
   ```
@@ -584,8 +587,8 @@ scripts that are not in this repository yet.
   then has `repo_try stage=cache reason=deadline`.
 - Each `rsync_queue` has exactly one `rsync_end` or `rsync_cancel`, and
   `rsync_end result` equals `repo_end stage=rsync result`.
-- The sum over all `repo_stats` lines equals the matching value of the stdout
-  summary; add repository-wide values once per `repo_id`. Exception: `del_files`
+- The sum over all `repo_stats` lines equals the matching value of the summary at
+  the end of `run.log`; add repository-wide values once per `repo_id`. Exception: `del_files`
   and `del_extra_files` can be **smaller** than the summary, because files that belong to no repository and are
   removed in the cleanup count only in the global total.
 - `obj_invalid` lines counted per `(rsync, notify, tal, type, kind)` equal the
@@ -663,11 +666,10 @@ which one did not answer. rpki-client itself is not changed.
 tools/rp-run.sh --strace <dir> -- <rpki-client arguments>
 ```
 
-- The result is the same two files as without `--strace` (`run.log`,
-  `rpki.out`). The converted lines (`rsync_dns`, `rsync_connect`) are put into
+- The result is the same single `run.log` as without `--strace`. The converted lines (`rsync_dns`, `rsync_connect`) are put into
   `run.log` where their times fit among the RPLOG lines (the time-stamped
-  original warnings are not used for this), and the last line is the conversion summary
-  (`trace_summary`). The order of the existing lines is not changed.
+  original warnings are not used for this), and the last line, after the stdout summary, is the
+  conversion summary (`trace_summary`). The order of the existing lines is not changed.
 - The raw traces (`st.<pid>`) are removed after the conversion. If the conversion
   fails or `python3` is missing, they are kept with a warning; fix the problem and
   convert again with `tools/trace/strace2rplog.py <dir>`.
