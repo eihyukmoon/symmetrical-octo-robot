@@ -250,16 +250,30 @@ rrdp:   rrdp_end    rsync=R id=13 notify=N result=ok serial=... method=notificat
 parent: repo_end    rsync=R repo_id=12 stage=rrdp result=ok dur_us=...
 ```
 
-RRDP fails, rsync is tried and fails too, the cache is used:
+RRDP (HTTPS) cannot connect, rsync is tried and fails too, the cache is used:
 ```
-parent: repo_try  ... stage=rrdp ... channel=new
-rrdp:   rrdp_end  ... result=fail ... err="..."
-parent: repo_end  ... stage=rrdp result=fail
-parent: repo_try  ... stage=rsync rsync_id=61 channel=new
-rsync:  rsync_queue / rsync_start / rsync_stderr ... / rsync_end ... result=fail exit=35
-parent: repo_end  ... stage=rsync result=fail
-parent: repo_try  ... stage=cache reason=failed
+parent: repo_try    rsync=R repo_id=12 stage=rrdp notify=N rrdp_id=13 channel=new
+http:   dns_start   rsync=R id=13 uri=N host=...
+http:   dns_ok      ... addrs=192.0.2.1,2001:db8::1
+http:   conn_fail   ... ip=192.0.2.1 err="Connection timed out"
+http:   conn_fail   ... ip=2001:db8::1 err="Network is unreachable"
+http:   http_fail   rsync=R id=13 uri=N stage=connect tried=2 total_us=...
+rrdp:   rrdp_end    rsync=R id=13 notify=N result=fail serial= method=notification err="http failed"
+parent: repo_end    rsync=R repo_id=12 stage=rrdp result=fail dur_us=...
+parent: repo_try    rsync=R repo_id=12 stage=rsync rsync_id=61 channel=new
+rsync:  rsync_queue rsync=R id=61 uri=R compare=1
+rsync:  rsync_start ... wait_us=...
+rsync:  rsync_stderr ... line="rsync error: timeout waiting for daemon connection (code 35) ..."
+rsync:  rsync_end   rsync=R id=61 uri=R result=fail exit=35 dur_us=...
+parent: repo_end    rsync=R repo_id=12 stage=rsync result=fail dur_us=...
+parent: repo_try    rsync=R repo_id=12 stage=cache reason=failed
 ```
+The HTTP part depends on where it failed: a DNS failure gives `dns_fail` then
+`http_fail stage=dns`, a TLS failure `tls_fail` then `http_fail stage=tls`, an
+error status from the server `http_hdr` lines and `http_fail stage=status`. In
+each case the RRDP side ends with `rrdp_end result=fail ... err="http failed"`.
+If the notification came in but the snapshot or a delta failed, `method` names
+that task.
 
 ---
 

@@ -246,16 +246,29 @@ rrdp:   rrdp_end    rsync=R id=13 notify=N result=ok serial=... method=notificat
 parent: repo_end    rsync=R repo_id=12 stage=rrdp result=ok dur_us=...
 ```
 
-RRDP가 실패해서 rsync를 시도하고, 그것도 실패해 캐시를 쓰는 경우:
+RRDP(HTTPS)로 연결하지 못해서 rsync를 시도하고, 그것도 실패해 캐시를 쓰는 경우:
 ```
-parent: repo_try  ... stage=rrdp ... channel=new
-rrdp:   rrdp_end  ... result=fail ... err="..."
-parent: repo_end  ... stage=rrdp result=fail
-parent: repo_try  ... stage=rsync rsync_id=61 channel=new
-rsync:  rsync_queue / rsync_start / rsync_stderr ... / rsync_end ... result=fail exit=35
-parent: repo_end  ... stage=rsync result=fail
-parent: repo_try  ... stage=cache reason=failed
+parent: repo_try    rsync=R repo_id=12 stage=rrdp notify=N rrdp_id=13 channel=new
+http:   dns_start   rsync=R id=13 uri=N host=...
+http:   dns_ok      ... addrs=192.0.2.1,2001:db8::1
+http:   conn_fail   ... ip=192.0.2.1 err="Connection timed out"
+http:   conn_fail   ... ip=2001:db8::1 err="Network is unreachable"
+http:   http_fail   rsync=R id=13 uri=N stage=connect tried=2 total_us=...
+rrdp:   rrdp_end    rsync=R id=13 notify=N result=fail serial= method=notification err="http failed"
+parent: repo_end    rsync=R repo_id=12 stage=rrdp result=fail dur_us=...
+parent: repo_try    rsync=R repo_id=12 stage=rsync rsync_id=61 channel=new
+rsync:  rsync_queue rsync=R id=61 uri=R compare=1
+rsync:  rsync_start ... wait_us=...
+rsync:  rsync_stderr ... line="rsync error: timeout waiting for daemon connection (code 35) ..."
+rsync:  rsync_end   rsync=R id=61 uri=R result=fail exit=35 dur_us=...
+parent: repo_end    rsync=R repo_id=12 stage=rsync result=fail dur_us=...
+parent: repo_try    rsync=R repo_id=12 stage=cache reason=failed
 ```
+HTTP 쪽은 실패한 단계에 따라 모양이 다릅니다. DNS가 실패하면 `dns_fail` 다음
+`http_fail stage=dns`, TLS가 실패하면 `tls_fail` 다음 `http_fail stage=tls`, 서버가
+오류 상태 코드를 주면 `http_hdr`와 `http_fail stage=status`가 나옵니다. 어느 경우든
+RRDP 쪽은 `rrdp_end result=fail ... err="http failed"`로 끝납니다. notification은
+받았는데 snapshot이나 delta에서 실패했다면 `method`가 그 작업 이름입니다.
 
 ---
 
