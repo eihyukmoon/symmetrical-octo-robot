@@ -147,8 +147,7 @@ rsync_fixup_dest(char *destdir, char *compdir)
 }
 
 /*
- * RP measurement: rsync_* lines, all start with
- * rsync="<rsync base URI of uri>" id=<rsyncrepo or tarepo id> uri="<uri>".
+ * RP measurement: rsync_* lines, all starting with rsync="" id= uri="".
  * The pid of the child is never logged.
  */
 static void __attribute__((format(printf, 3, 4)))
@@ -164,12 +163,6 @@ rp_log(const struct rsync *s, const char *event, const char *fmt, ...)
 	rplog("rsync", event, "rsync=\"%s\" id=%u uri=\"%s\"%s",
 	    rplog_str(pbuf, sizeof(pbuf), s->rp_pp), s->id,
 	    rplog_str(ubuf, sizeof(ubuf), s->uri), extra);
-}
-
-static uint64_t
-rp_since_us(uint64_t start)
-{
-	return (getmonotime_ns() - start) / 1000;
 }
 
 /* Copy child output to our stderr, best effort like the child did. */
@@ -449,8 +442,7 @@ proc_rsync(char *prog, char *bind_addr, int fd)
 
 	/*
 	 * RP measurement: line buffered stderr, so that a warning goes out
-	 * in one write and an RPLOG line of another process cannot land in
-	 * the middle of it. The output itself is the same.
+	 * in one write and no RPLOG line of another process lands inside it.
 	 */
 	setvbuf(stderr, NULL, _IOLBF, BUFSIZ);
 

@@ -638,8 +638,9 @@ http_resolv(const struct http_request *req, struct addrinfo **res,
 /*
  * RP measurement helpers for the connection and request events.
  * Every externally supplied string goes through rplog_str() with its
- * own buffer. Helpers that build an error text save and restore errno
- * so the existing warn() calls around them still see the right value.
+ * own buffer. rplog() keeps errno. A helper that calls ip_info() or
+ * strerror() before it, or does not call rplog() at all (rp_fail()),
+ * saves and restores errno for the warn() calls around it.
  */
 #define RPLOG_PREFIX_MAX	(2 * RPLOG_URI_MAX + 64)
 
@@ -662,14 +663,6 @@ rp_req_prefix(char *buf, size_t bufsz, const struct http_request *req)
 	if (req == NULL)
 		return rp_prefix(buf, bufsz, NULL, 0, NULL);
 	return rp_prefix(buf, bufsz, req->rsync, req->id, req->uri);
-}
-
-static unsigned long long
-rp_since_us(uint64_t start)
-{
-	if (start == 0)
-		return 0;
-	return (getmonotime_ns() - start) / 1000;
 }
 
 /*
@@ -744,16 +737,7 @@ rp_fail(struct http_connection *conn, const char *stage, const char *fmt, ...)
 	errno = saved_errno;
 }
 
-/*
- * " total_us=N[ xfer_us=N]", shared by http_done and http_fail:
- * total_us from when the request left the queue, xfer_us from http_req,
- * left out if the request was never sent.
- */
-/*
- * http_hdr: one line per response status or header line, CRLF already
- * stripped by http_get_line(). Lines are logged up to RPLOG_HDR_MAX
- * bytes, longer ones are cut and get truncated=1.
- */
+/* http_hdr: one status or header line, longer ones cut (truncated=1) */
 #define RPLOG_HDR_MAX	2048
 
 static void
@@ -770,6 +754,10 @@ rp_hdr(struct http_connection *conn, const char *line)
 	    len > RPLOG_HDR_MAX ? " truncated=1" : "");
 }
 
+/*
+ * " total_us=N[ xfer_us=N]" of http_done and http_fail; xfer_us is left
+ * out if the request was never sent.
+ */
 static const char *
 rp_times(char *buf, size_t bufsz, const struct http_request *req)
 {
@@ -795,7 +783,6 @@ rp_req_fail(const struct http_request *req, const char *stage,
 	char pbuf[RPLOG_PREFIX_MAX], ebuf[RPLOG_ERR_MAX], tbuf[64];
 	char efield[RPLOG_ERR_MAX + 8] = "";
 	char trbuf[32] = "";
-	int saved_errno = errno;
 
 	rp_req_prefix(pbuf, sizeof(pbuf), req);
 	if (strcmp(stage, "connect") == 0)
@@ -805,7 +792,6 @@ rp_req_fail(const struct http_request *req, const char *stage,
 		    rplog_str(ebuf, sizeof(ebuf), err));
 	rplog("http", "http_fail", "%s stage=%s%s%s%s",
 	    pbuf, stage, trbuf, efield, rp_times(tbuf, sizeof(tbuf), req));
-	errno = saved_errno;
 }
 
 static const char *
@@ -1239,11 +1225,7 @@ http_done(struct http_connection *conn, enum http_result res)
 	conn->idle_time = getmonotime() + HTTP_IDLE_TIMEOUT;
 
 	if (conn->req) {
-		/*
-		 * RP measurement: bytes is the body handed to the parent
-		 * (decoded), wire_bytes the body read off the connection
-		 * (before inflate, without chunk framing).
-		 */
+		/* RP measurement: bytes decoded, wire_bytes as read */
 		char pbuf[RPLOG_PREFIX_MAX], tbuf[64];
 		char sha[16 + 2 * SHA256_DIGEST_LENGTH] = "";
 
@@ -1426,11 +1408,7 @@ http_connect(struct http_connection *conn)
 	}
 
 	if (conn->fd == -1) {
-		/*
-		 * RP measurement: only the stage is recorded; http_fail prints
-		 * no err for it, the reasons are in the conn_fail lines,
-		 * one per address; tried=N counts them.
-		 */
+		/* RP measurement: the reasons are in the conn_fail lines */
 		conn->rp_stage = "connect";
 		conn->rp_err[0] = '\0';
 		conn->rp_fail_tried = conn->rp_tried;
@@ -1778,10 +1756,8 @@ http_redirect(struct http_connection *conn)
 			err(1, NULL);
 
 	/*
-	 * RP measurement: the 3xx response ends this request here, once its
-	 * header is parsed; the body that follows is discarded, so bytes=0
-	 * and wire_bytes=0.
-	 * location is the resolved absolute URI that is requested next.
+	 * RP measurement: the 3xx ends this request once its header is
+	 * parsed; the body is discarded (bytes=0, wire_bytes=0).
 	 */
 	{
 		char pbuf[RPLOG_PREFIX_MAX], lbuf[RPLOG_URI_MAX], tbuf[64];
@@ -2591,8 +2567,7 @@ proc_http(char *bind_addr, int fd)
 
 	/*
 	 * RP measurement: line buffered stderr, so that a warning goes out
-	 * in one write and an RPLOG line of another process cannot land in
-	 * the middle of it. The output itself is the same.
+	 * in one write and no RPLOG line of another process lands inside it.
 	 */
 	setvbuf(stderr, NULL, _IOLBF, BUFSIZ);
 

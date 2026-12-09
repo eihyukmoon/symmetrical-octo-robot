@@ -71,11 +71,9 @@ struct rrdprepo {
 	char			*notifyuri;
 	char			*basedir;
 	/*
-	 * RP measurement: repouri (rsync base URI) of the PP whose
-	 * repo_lookup() created this rrdprepo. It names the PP that caused
-	 * the HTTP requests of this rrdprepo. Other PPs sharing the same
-	 * notification URI get the existing rrdprepo from rrdp_get() and
-	 * cause no HTTP request of their own, so they never show up here.
+	 * RP measurement: repouri of the PP whose repo_lookup() created this
+	 * rrdprepo; other PPs with the same notification URI share it and
+	 * cause no HTTP request of their own.
 	 */
 	char			*ppuri;
 	struct filepath_tree	 deleted;
@@ -345,13 +343,8 @@ repo_state_string(const struct repo *rp)
 }
 
 /*
- * RP measurement: repo_try / repo_end lines of the parent process.
- * A PP (struct repo, named by its rsync base URI) goes through the
- * stages rrdp -> rsync -> cache, a TA through ta -> cache. repo_try is
- * logged when a PP starts a stage, repo_end when that stage ends (not
- * for cache). channel= on rrdp, rsync and ta tells whether the PP
- * created the rrdprepo/rsyncrepo/tarepo (new) or joined an existing
- * one that was loading, done or failed; only new causes a fetch.
+ * RP measurement: repo_try / repo_end of the stages of a PP (rrdp ->
+ * rsync -> cache, ta -> cache); channel= see LOGFORMAT 6.2.
  */
 /* PP name: rsync base URI, for a TA the one stored in the tarepo. */
 static const char *
@@ -2122,12 +2115,9 @@ repo_stats_collect(void (*cb)(const struct repo *, const struct repostats *,
 }
 
 /*
- * RP measurement: repo_stats, one line per repository and TAL with the
- * values repo_tal_stats_collect() and repo_stats_collect() sum up for
- * the summary. The repostats values belong to the repository, a
- * repository used by more than one TAL repeats them on each line
- * (sum them once per repo_id). A repository without TAL stats gets one
- * line with tal="" so that its repostats are not lost.
+ * RP measurement: repo_stats, one line per repository and TAL with what
+ * the summary sums up; the repostats values repeat on each TAL line of a
+ * repository. One without TAL stats gets a line with tal="".
  */
 struct rp_stats_arg {
 	int	 talid;

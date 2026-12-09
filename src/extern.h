@@ -1074,6 +1074,7 @@ void		 logx(const char *fmt, ...)
 		    __attribute__((format(printf, 1, 2)));
 time_t		 getmonotime(void);
 uint64_t	 getmonotime_ns(void);
+unsigned long long rp_since_us(uint64_t);
 void		 rplog(const char *, const char *, const char *, ...)
 		    __attribute__((format(printf, 3, 4)));
 const char	*rplog_str(char *, size_t, const char *);

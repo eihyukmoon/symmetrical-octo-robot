@@ -159,14 +159,19 @@ getmonotime_ns(void)
 	return ((uint64_t)ts.tv_sec * 1000000000ULL + (uint64_t)ts.tv_nsec);
 }
 
+/* RP measurement: microseconds since start (getmonotime_ns()), 0 if unset */
+unsigned long long
+rp_since_us(uint64_t start)
+{
+	if (start == 0)
+		return 0;
+	return (getmonotime_ns() - start) / 1000;
+}
+
 /*
- * RP measurement log, always emitted regardless of verbose:
- *   RPLOG <UTC ISO8601 with usec>Z <proc>: <event> key=value ...
- * "fmt" carries the key=value part; callers must wrap values that may
- * contain whitespace in double quotes. The whole line is built in a
- * buffer and emitted with a single write(2) so that lines from the
- * different processes sharing stderr do not interleave. A line
- * (including the trailing newline) is always shorter than RPLOG_MAX.
+ * RP measurement: "RPLOG <time>Z <proc>: <event> <fmt>", also without -v.
+ * Built in one buffer and written with one write(2), so that lines of the
+ * processes sharing stderr do not interleave; shorter than RPLOG_MAX.
  */
 #define RPLOG_MAX	4096
 
@@ -220,18 +225,11 @@ rplog(const char *proc, const char *event, const char *fmt, ...)
 }
 
 /*
- * RP measurement: escape an untrusted string for a quoted "..." rplog()
- * value, into the caller's buf (bufsz >= 4); NULL gives "". Each
- * character is first encoded like strnvis(VIS_SAFE) does (so '\\' becomes
- * "\\\\" and e.g. 0xa2 becomes "\M-\""), then any '"', '\n', '\r', '\t',
- * '\b' or '\a' left in that encoding, which VIS_SAFE passes through,
- * becomes \" \n \r \t \b \a. vis encodes 0x1c, 0x9c and 0xdc as "\^\",
- * "\M^\" and "\M-\", ending in a lone backslash that would pair up with
- * the next escape (e.g. "\M-\" + "\"" reads as "\M-\\" + '"'), so those
- * get vis' octal form "\034" / "\234" / "\334" instead. The result has no
- * quote or line break, and every backslash starts a complete sequence.
- * Only bufsz limits the length; if the value had to be cut, it ends in
- * "..." and no escape sequence is split.
+ * RP measurement: escape s for a quoted rplog() value into buf (bufsz >= 4),
+ * NULL gives "": strnvis(VIS_SAFE) per character, then " \n \r \t \b \a
+ * escaped. 0x1c, 0x9c and 0xdc get vis' octal form, as their usual form
+ * ends in a lone backslash that would pair up with the next escape. A cut
+ * value ends in "..." and no escape sequence is split.
  */
 const char *
 rplog_str(char *buf, size_t bufsz, const char *s)
@@ -702,12 +700,8 @@ queue_add_from_tal(struct tal *tal)
 }
 
 /*
- * RP measurement: nca line for a CA cert whose repository is not
- * looked up (skiplist, not_shortlisted, defer) or that comes from the
- * non-functional CA history (retry), that has a valid mft again
- * (recovered), or that turned out non-functional without history
- * (first, logged at the end of the run). nca is NULL
- * for skiplist and not_shortlisted, there is no backoff state then.
+ * RP measurement: nca line (actions in LOGFORMAT 6.3). nca is NULL for
+ * skiplist and not_shortlisted: there is no backoff state then.
  */
 static void
 rp_nca(const char *carepo, const char *notify, const char *path,
@@ -777,9 +771,8 @@ queue_add_from_cert(const struct cert *cert, struct nca_tree *ncas)
 
 	skip = nca_skip_sync(ncas, cert);
 	/*
-	 * RP measurement: only CAs with history are logged here, a CA
-	 * without history is every working CA too (first is logged at
-	 * the end of the run if it turned out non-functional).
+	 * RP measurement: only CAs with history, else every working CA
+	 * would be logged (first comes at the end of the run).
 	 */
 	if (cert->purpose != CERT_PURPOSE_TA) {
 		struct nonfunc_ca *nca, needle = { .certid = cert->certid };
@@ -1291,8 +1284,7 @@ main(int argc, char *argv[])
 
 	/*
 	 * RP measurement: line buffered stderr, so that a warning goes out
-	 * in one write and an RPLOG line of another process cannot land in
-	 * the middle of it. The output itself is the same.
+	 * in one write and no RPLOG line of another process lands inside it.
 	 */
 	setvbuf(stderr, NULL, _IOLBF, BUFSIZ);
 

@@ -723,8 +723,7 @@ proc_rrdp(int fd)
 
 	/*
 	 * RP measurement: line buffered stderr, so that a warning goes out
-	 * in one write and an RPLOG line of another process cannot land in
-	 * the middle of it. The output itself is the same.
+	 * in one write and no RPLOG line of another process lands inside it.
 	 */
 	setvbuf(stderr, NULL, _IOLBF, BUFSIZ);
 
