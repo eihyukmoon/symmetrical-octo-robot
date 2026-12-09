@@ -282,19 +282,18 @@ rp_end_fail(const struct rrdp *s)
 /* rrdp_notif and rrdp_decide after notification_done() */
 static void
 rp_notif(const struct rrdp *s, const char *session, long long serial,
-    size_t ndeltas, long long dmin, long long dmax,
-    const char *lsession, long long lserial)
+    size_t ndeltas, long long dmin, long long dmax)
 {
-	char	 sbuf[256], lbuf[256], minbuf[32] = "", maxbuf[32] = "";
+	char	 sbuf[256], minbuf[32] = "", maxbuf[32] = "";
 
 	if (ndeltas > 0) {
 		snprintf(minbuf, sizeof(minbuf), "%lld", dmin);
 		snprintf(maxbuf, sizeof(maxbuf), "%lld", dmax);
 	}
 	rp_log(s, "rrdp_notif", "session=\"%s\" serial=%lld deltas=%zu "
-	    "delta_min=%s delta_max=%s local_session=\"%s\" local_serial=%lld",
+	    "delta_min=%s delta_max=%s",
 	    rplog_str(sbuf, sizeof(sbuf), session), serial, ndeltas, minbuf,
-	    maxbuf, rplog_str(lbuf, sizeof(lbuf), lsession), lserial);
+	    maxbuf);
 }
 
 static void
@@ -321,6 +320,7 @@ rrdp_new(unsigned int id, char *local, char *notify, char *ppuri,
     struct rrdp_session *state)
 {
 	struct rrdp *s;
+	char lbuf[256];
 
 	if ((s = calloc(1, sizeof(*s))) == NULL)
 		err(1, NULL);
@@ -342,6 +342,12 @@ rrdp_new(unsigned int id, char *local, char *notify, char *ppuri,
 	    notify);
 
 	TAILQ_INSERT_TAIL(&states, s, entry);
+
+	/* RP measurement: the local state this fetch starts from */
+	rp_log(s, "rrdp_start", "local_session=\"%s\" local_serial=%lld",
+	    rplog_str(lbuf, sizeof(lbuf),
+	    state != NULL ? state->session_id : NULL),
+	    state != NULL ? state->serial : 0LL);
 }
 
 static void
@@ -472,8 +478,7 @@ rrdp_finished(struct rrdp *s)
 			notification_rp_info(s->nxml, &rp_session, &rp_serial,
 			    &rp_ndeltas, &rp_dmin, &rp_dmax);
 			rp_notif(s, rp_session, rp_serial, rp_ndeltas, rp_dmin,
-			    rp_dmax, s->repository->session_id,
-			    s->repository->serial);
+			    rp_dmax);
 			s->task = notification_done(s->nxml, s->last_mod);
 			s->last_mod = NULL;
 			rp_decide(s);
